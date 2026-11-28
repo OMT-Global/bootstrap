@@ -1,14 +1,33 @@
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID, sign } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { TLSSocket } from "node:tls";
 import { AssumeRoleWithWebIdentityCommand, STSClient } from "@aws-sdk/client-sts";
 import { GetObjectCommand, GetObjectRetentionCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DecryptCommand, KMSClient } from "@aws-sdk/client-kms";
+import { createLocalJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { z } from "zod";
 import { parseCanonical, PRIVATE_PROVENANCE_LIMITS, RETENTION_MS, timestamp } from "./private-provenance-codec.js";
+import {
+  encodePrivateReadAuditSubmission, inspectPrivateReadAuditSubmission, parsePrivateApprovalStateRecord,
+  privateApprovalStateKey, privateAuditAckSchema, PrivateStateConflict, verifyPrivateReadAuditAck, verifyPrivateReadAuditSubmission,
+  type PrivateApprovalStore, type PrivateReadObservation, type PrivateReadPorts
+} from "./private-provenance-read.js";
+import { controlBase, controlDigest, controlHash, controlId, controlText, controlWire, parsePrivateControl,
+  verifyPrivateControl, type PrivateControlKey } from "./private-provenance-control.js";
 import { createPrivateCiphertextWriter, createPrivateCiphertextVerifier, type PrivateCaptureStorageIntent,
   type PrivateCiphertextStorage, type PrivateCiphertextInspection } from "./private-provenance-storage.js";
-import { createLocalJWKSet, jwtVerify, type JWTPayload } from "jose";
 import {
   inspectInstalledDeployment, verifyCurrentPointer,
   type InstalledDeployment, type CurrentDeployment
 } from "./private-provenance-deployment.js";
+import { observeWorkloadPublicGitHubReviews, publicPullRequestContextSchema,
+  type PublicPullRequestContext } from "./provenance-github.js";
+import {
+  createPublicProvenance, provenanceSigningKeyFingerprint, signedProvenanceSigningPayload,
+  signedPublicProvenanceSchema, verifySignedPublicProvenance, PROVENANCE_SIGNATURE_ALGORITHM,
+  PROVENANCE_CANONICALIZATION_ID, SIGNED_PROVENANCE_ENVELOPE_VERSION, type ProvenanceSigningPublicKey
+} from "./provenance.js";
 
 const ISSUER = "https://token.actions.githubusercontent.com";
 const JWKS = `${ISSUER}/.well-known/jwks`;
@@ -83,7 +102,7 @@ async function json(url: string, token: string | undefined, signal: AbortSignal,
   } finally { signal.removeEventListener("abort", cancel); cancel(); }
 }
 
-function runtime() {
+function runtime(audience = AUDIENCE) {
   const token = process.env.GITHUB_TOKEN;
   const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   const runId = process.env.GITHUB_RUN_ID; const attempt = process.env.GITHUB_RUN_ATTEMPT;
@@ -96,33 +115,37 @@ function runtime() {
     && /^[a-z0-9-]+\.actions\.githubusercontent\.com$/.test(url.hostname)
     && /^\/[A-Za-z0-9._/-]+\/idtoken$/.test(url.pathname)
     && [...url.searchParams.keys()].every((key) => key === "api-version" || key === "audience")
-    && (!url.searchParams.has("audience") || url.searchParams.get("audience") === AUDIENCE));
-  url.searchParams.set("audience", AUDIENCE);
+    && (!url.searchParams.has("audience") || url.searchParams.get("audience") === audience));
+  url.searchParams.set("audience", audience);
   return { githubToken: token, requestToken, tokenUrl: url.href, runId, attempt };
 }
-function enrollment(installed: InstalledDeployment) {
+function enrollment(installed: InstalledDeployment, workloadId = installed.localWorkloadId) {
   inspectInstalledDeployment(installed, new Date());
   const binding = installed.binding;
-  const workload = binding.workloads.find((w) => w.id === installed.localWorkloadId)!;
+  const workload = binding.workloads.find((w) => w.id === workloadId)!;
   const role = binding.aws.roles.find((r) => r.purpose === workload.purpose)!;
   const repository = workload.repositoryId === binding.controlRepository.id ? binding.controlRepository
     : binding.repositories.find((r) => r.id === workload.repositoryId)!;
   insist(workload && role && repository); return { binding, workload, role, repository };
 }
-async function verifyToken(token: string, installed: InstalledDeployment, runId: string, attempt: string, signal: AbortSignal) {
-  const { workload, role, repository } = enrollment(installed);
+async function verifyToken(token: string, installed: InstalledDeployment, signal: AbortSignal,
+  options: { runId?: string; attempt?: string; audience?: string; workloadId?: string }) {
+  const { workload, role, repository } = enrollment(installed, options.workloadId);
+  const audience = options.audience ?? AUDIENCE;
   insist(text(token, MAX_DOCUMENT));
   const keys = await json(JWKS, undefined, signal, 65_536);
   insist(Array.isArray(keys.keys) && keys.keys.length > 0 && keys.keys.length <= 16);
   const { payload: c, protectedHeader } = await jwtVerify(token, createLocalJWKSet(keys as { keys: any[] }), {
-    issuer: ISSUER, audience: AUDIENCE, subject: role.oidcSubject, algorithms: ["RS256"], typ: "JWT",
+    issuer: ISSUER, audience, subject: role.oidcSubject, algorithms: ["RS256"], typ: "JWT",
     clockTolerance: 0, maxTokenAge: 600, requiredClaims: ["iat", "nbf", "exp", "jti"], currentDate: new Date()
   });
   insist(text(protectedHeader.kid, 256) && Object.keys(protectedHeader).every((k) => ["alg", "kid", "typ", "x5t"].includes(k))
-    && c.aud === AUDIENCE && typeof c.iat === "number" && Number.isSafeInteger(c.iat)
+    && c.aud === audience && typeof c.iat === "number" && Number.isSafeInteger(c.iat)
     && typeof c.exp === "number" && Number.isSafeInteger(c.exp) && c.exp > c.iat && c.exp - c.iat <= 600
     && text(c.jti, 256) && c.repository === repository.nameWithOwner && c.repository_id === repository.id
-    && c.repository_owner_id === repository.ownerId && c.run_id === runId && c.run_attempt === attempt
+    && c.repository_owner_id === repository.ownerId && numeric(c.run_id) && numeric(c.run_attempt)
+    && (options.runId === undefined || c.run_id === options.runId)
+    && (options.attempt === undefined || c.run_attempt === options.attempt)
     && c.environment === workload.environment && c.event_name === workload.eventName && c.ref === workload.ref
     && c.runner_environment === workload.runnerClass && sha(c.sha) && sha(c.workflow_sha)
     && numeric(c.actor_id) && numeric(c.check_run_id) && text(c.workflow_ref, 1024));
@@ -130,8 +153,8 @@ async function verifyToken(token: string, installed: InstalledDeployment, runId:
   insist(c.job_workflow_ref === workload.workflowRef && c.job_workflow_sha === workload.workflowSha);
   return c;
 }
-async function nativeContext(session: Pick<Session, "installed" | "githubToken" | "claims" | "runId" | "attempt">, signal: AbortSignal) {
-  const { workload, repository } = enrollment(session.installed); const c = session.claims;
+async function nativeContext(session: Pick<Session, "installed" | "githubToken" | "claims" | "runId" | "attempt">, signal: AbortSignal, workloadId?: string) {
+  const { workload, repository } = enrollment(session.installed, workloadId); const c = session.claims;
   const prefix = `https://api.github.com/repos/${repository.nameWithOwner}`;
   const get = (path: string) => json(prefix + path, session.githubToken, signal);
   const sameRepository = (r: Json) => r && id(r.id) === repository.id && r.full_name === repository.nameWithOwner
@@ -206,7 +229,7 @@ async function pointer(session: Session, signal: AbortSignal): Promise<CurrentDe
 
 // Credentials stay inside this module; every exchange uses the already verified exact role/token.
 async function exchange(session: Pick<Session, "installed" | "token" | "claims" | "runId" | "attempt">,
-  policy: string, signal: AbortSignal): Promise<{ s3: S3Client; expires: number }> {
+  policy: string, signal: AbortSignal, custody = false): Promise<{ s3: S3Client; expires: number; kms?: KMSClient }> {
   const { binding, role } = enrollment(session.installed);
   insist(!signal.aborted && Date.now() < session.claims.exp! * 1000 && Buffer.byteLength(policy) <= 2048);
   const config = { region: REGION, maxAttempts: 1, useFipsEndpoint: false, useDualstackEndpoint: false,
@@ -225,11 +248,16 @@ async function exchange(session: Pick<Session, "installed" | "token" | "claims" 
         `arn:aws:sts::${binding.aws.accountId}:assumed-role/${role.arn.split("/").at(-1)}/${sessionName}`
       && c && text(c.AccessKeyId, 128) && text(c.SecretAccessKey, 256) && text(c.SessionToken, 16_384)
       && expires && Number.isFinite(expires) && expires > Date.now() + 30_000 && expires <= started + role.sessionSeconds * 1000 + 5000);
+    const credentials = {
+      accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken, expiration: c.Expiration!
+    };
     const s3 = new S3Client({ ...config, endpoint: `https://s3.${REGION}.amazonaws.com`, forcePathStyle: true,
-      followRegionRedirects: false, useArnRegion: false, credentials: {
-        accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken, expiration: c.Expiration!
-      } });
-    return { s3, expires: Math.min(expires, session.claims.exp! * 1000, Date.parse(binding.validUntil)) };
+      followRegionRedirects: false, useArnRegion: false, credentials });
+    try {
+      const kms = custody ? new KMSClient({ ...config, endpoint: `https://kms.${REGION}.amazonaws.com`, credentials }) : undefined;
+      return { s3, expires: Math.min(expires, session.claims.exp! * 1000, Date.parse(binding.validUntil)),
+        ...(kms ? { kms } : {}) };
+    } catch (error) { s3.destroy(); throw error; }
   } finally { sts.destroy(); }
 }
 /** Fixed Actions-runtime entrypoint; importing the module performs no credential lookup or provider operation. */
@@ -238,7 +266,7 @@ export async function establishPrivateRoleIdentity(installed: InstalledDeploymen
     const { workload } = enrollment(installed); const inputs = runtime();
     const acquired = await json(inputs.tokenUrl, inputs.requestToken, abortSignal, MAX_DOCUMENT + 1024);
     insist(text(acquired.value, MAX_DOCUMENT)); const token = acquired.value;
-    const claims = await verifyToken(token, installed, inputs.runId, inputs.attempt, abortSignal);
+    const claims = await verifyToken(token, installed, abortSignal, { runId: inputs.runId, attempt: inputs.attempt });
     const context = { installed, token, claims, githubToken: inputs.githubToken, runId: inputs.runId, attempt: inputs.attempt };
     await nativeContext(context, abortSignal);
     const lease = await exchange(context, sessionPolicy(installed), abortSignal);
@@ -263,6 +291,170 @@ export function disposePrivateRoleIdentity(identity: PrivateRoleIdentity): void 
   session.controller.abort(); session.s3.destroy(); session.token = ""; session.githubToken = "";
 }
 
+// The configured descriptor is selected exclusively through the enrolled local workload and current root binding.
+function signingCustody(session: Session, purpose: "public-manifest" | "audit-ack" | "workload-transport") {
+  const { binding, workload } = enrollment(session.installed);
+  const transport = purpose === "workload-transport";
+  insist(workload.purpose === (transport ? "read-broker" : purpose === "public-manifest" ? "public-signer" : "audit"));
+  const fingerprint = transport ? workload.transportKeyFingerprint : workload.signingKeyFingerprint;
+  const key = session.installed.keys.find((entry) => entry.fingerprint === fingerprint);
+  insist(key && key.ownerId === workload.id && key.purpose === purpose && !key.revoked && key.custody
+    && Date.parse(key.notBefore) <= Date.now() && Date.now() < Date.parse(key.notAfter));
+  return {
+    key, versionId: key.custody.versionId, sha256: key.custody.ciphertextSha256,
+    object: `keys/${transport ? "transport" : "semantic"}/v1/${binding.epoch}/${key.fingerprint}.pkcs8.kms`,
+    context: { purpose: key.purpose, ownerId: key.ownerId, fingerprint: key.fingerprint, configEpoch: String(binding.epoch) }
+  };
+}
+function custodyPolicy(session: Session, custody: ReturnType<typeof signingCustody>) {
+  const { binding } = enrollment(session.installed);
+  const resource = `arn:aws:s3:::${binding.aws.buckets.custody}/${custody.object}`;
+  return JSON.stringify({ Version: "2012-10-17", Statement: [
+    { Effect: "Allow", Action: "s3:GetObjectVersion", Resource: resource,
+      Condition: { StringEquals: { "s3:VersionId": custody.versionId } } },
+    { Effect: "Allow", Action: "kms:Decrypt", Resource: binding.aws.keys.serviceArn,
+      Condition: { StringEquals: { "kms:ViaService": `s3.${REGION}.amazonaws.com`, "kms:CallerAccount": binding.aws.accountId,
+        "kms:EncryptionContext:aws:s3:arn": resource } } },
+    { Effect: "Allow", Action: "kms:Decrypt", Resource: binding.aws.keys.custodyArn, Condition: {
+      StringEquals: { "kms:CallerAccount": binding.aws.accountId, "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT",
+        ...Object.fromEntries(Object.entries(custody.context).map(([key, value]) => [`kms:EncryptionContext:${key}`, value])) },
+      "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": Object.keys(custody.context) }
+    } }
+  ] });
+}
+const MAX_WRAPPED_SIGNER_BYTES = 6144;
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+async function readCustodyObject(session: Session, custody: ReturnType<typeof signingCustody>, signal: AbortSignal) {
+  const { binding } = enrollment(session.installed);
+  const output = await session.s3.send(new GetObjectCommand({
+    Bucket: binding.aws.buckets.custody, Key: custody.object, VersionId: custody.versionId,
+    ExpectedBucketOwner: binding.aws.accountId, ChecksumMode: "ENABLED"
+  }), { abortSignal: signal });
+  const body = output.Body;
+  const destroy = () => { if (body && "destroy" in body && typeof body.destroy === "function") body.destroy(); };
+  signal.addEventListener("abort", destroy, { once: true });
+  try {
+    insist(!signal.aborted && Date.now() < session.expires && output.$metadata.httpStatusCode === 200
+      && output.VersionId === custody.versionId && output.ChecksumType === "FULL_OBJECT"
+      && output.ServerSideEncryption === "aws:kms" && output.SSEKMSKeyId === binding.aws.keys.serviceArn
+      && output.BucketKeyEnabled !== true && !output.DeleteMarker && output.ContentRange === undefined
+      && output.PartsCount === undefined && output.SSECustomerAlgorithm === undefined
+      && Number.isSafeInteger(output.ContentLength) && output.ContentLength! > 0 && output.ContentLength! <= MAX_WRAPPED_SIGNER_BYTES
+      && body && Symbol.asyncIterator in body);
+    const bytes = Buffer.alloc(output.ContentLength!);
+    let length = 0;
+    for await (const chunk of body as AsyncIterable<Uint8Array>) {
+      insist(!signal.aborted && Date.now() < session.expires && chunk instanceof Uint8Array
+        && chunk.byteLength > 0 && length + chunk.byteLength <= bytes.length);
+      bytes.set(chunk, length);
+      length += chunk.byteLength;
+    }
+    const digest = createHash("sha256").update(bytes).digest();
+    insist(!signal.aborted && length === bytes.length && output.ChecksumSHA256 === digest.toString("base64")
+      && custody.sha256 === digest.toString("hex"));
+    return bytes;
+  } finally {
+    signal.removeEventListener("abort", destroy);
+    destroy();
+  }
+}
+
+// Never expose an unwrapped key or a general signing function outside this module.
+async function unwrapSigningKey(session: Session, scoped: Session, kms: KMSClient | undefined,
+  custody: ReturnType<typeof signingCustody>, signal: AbortSignal) {
+  const ciphertext = await readCustodyObject(scoped, custody, signal);
+  const { binding } = enrollment(session.installed);
+  await pointer(session, signal);
+  insist(kms && !signal.aborted && Date.now() < scoped.expires);
+  const response = await kms.send(new DecryptCommand({ CiphertextBlob: ciphertext, KeyId: binding.aws.keys.custodyArn,
+    EncryptionAlgorithm: "SYMMETRIC_DEFAULT", EncryptionContext: custody.context }), { abortSignal: signal });
+  const plaintext = response.Plaintext;
+  try {
+    insist(!signal.aborted && Date.now() < scoped.expires && response.$metadata.httpStatusCode === 200
+      && response.KeyId === binding.aws.keys.custodyArn && response.EncryptionAlgorithm === "SYMMETRIC_DEFAULT"
+      && response.CiphertextForRecipient === undefined && plaintext instanceof Uint8Array
+      && plaintext.byteLength === ED25519_PKCS8_PREFIX.byteLength + 32
+      && ED25519_PKCS8_PREFIX.every((byte, index) => plaintext[index] === byte));
+    const der = Buffer.from(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength);
+    const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+    insist(privateKey.asymmetricKeyType === "ed25519");
+    const publicKey = createPublicKey(privateKey).export({ format: "jwk" }) as ProvenanceSigningPublicKey;
+    insist(provenanceSigningKeyFingerprint(publicKey) === custody.key.fingerprint);
+    return { privateKey, publicKey };
+  } finally { if (plaintext instanceof Uint8Array) plaintext.fill(0); }
+}
+
+async function observeSignablePullRequest(session: Session, expected: PublicPullRequestContext, signal: AbortSignal) {
+  const { binding } = enrollment(session.installed);
+  const enrolled = binding.repositories.find((repo) => repo.nameWithOwner === expected.repository);
+  insist(enrolled);
+  const root = `https://api.github.com/repos/${enrolled.nameWithOwner}`;
+  const baseMatches = (repo: Json) => repo && id(repo.id) === enrolled.id && repo.full_name === enrolled.nameWithOwner
+    && repo.private === false && repo.owner && id(repo.owner.id) === enrolled.ownerId && text(repo.node_id, 256);
+  const native = await json(root, session.githubToken, signal);
+  insist(baseMatches(native));
+  const observe = async () => {
+    const pr = await json(`${root}/pulls/${expected.pullRequest}`, session.githubToken, signal);
+    insist(pr.number === expected.pullRequest && pr.state === "open" && pr.draft === false
+      && text(pr.node_id, 256) && baseMatches(pr.base?.repo) && pr.base.repo.node_id === native.node_id
+      && pr.base.ref === enrolled.baseRef.slice("refs/heads/".length) && sha(pr.base.sha)
+      && pr.head?.sha === expected.commitSha && pr.head.repo?.private === false && text(pr.head.repo.node_id, 256));
+    return { identity: { repositoryNodeId: native.node_id, headRepositoryNodeId: pr.head.repo.node_id, pullRequestNodeId: pr.node_id },
+      baseSha: pr.base.sha };
+  };
+  const before = await observe();
+  const identity = before.identity;
+  const reviews = await observeWorkloadPublicGitHubReviews(expected, identity, session.githubToken, signal);
+  insist(JSON.stringify(before) === JSON.stringify(await observe()));
+  return { reviewers: reviews.reviewers, snapshot: JSON.stringify({ ...before, reviews: reviews.snapshot }) };
+}
+
+/** Construct a v2 envelope only for current native approvals of the selected enrolled PR. */
+export async function signPrivateRolePublicProvenance(identity: PrivateRoleIdentity, selector: PublicPullRequestContext,
+  signal?: AbortSignal): Promise<Buffer> {
+  try {
+    const session = sessions.get(identity);
+    insist(session && !session.controller.signal.aborted && Date.now() < session.expires);
+    const expected = publicPullRequestContextSchema.parse(selector);
+    const custody = signingCustody(session, "public-manifest");
+    return await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      await fresh(session, abortSignal);
+      const before = await observeSignablePullRequest(session, expected, abortSignal);
+      await fresh(session, abortSignal);
+      const lease = await exchange(session, custodyPolicy(session, custody), abortSignal, true);
+      let result: Buffer;
+      try {
+        const scoped = { ...session, ...lease };
+        await pointer(session, abortSignal);
+        const { privateKey, publicKey } = await unwrapSigningKey(session, scoped, lease.kms, custody, abortSignal);
+        await pointer(session, abortSignal);
+        insist(!abortSignal.aborted && Date.now() < lease.expires);
+        signingCustody(session, "public-manifest");
+        const signedAt = new Date().toISOString();
+        const manifest = createPublicProvenance({ runId: `gh-${session.runId}-${session.attempt}`,
+          subject: { repository: expected.repository, commitSha: expected.commitSha, ref: `refs/pull/${expected.pullRequest}/head` },
+          execution: { workflow: "bootstrap-public-signer", createdAt: signedAt }, reviewers: before.reviewers });
+        const value = sign(null, Buffer.from(signedProvenanceSigningPayload(manifest, signedAt), "utf8"), privateKey).toString("base64");
+        const envelope = signedPublicProvenanceSchema.parse({ envelopeVersion: SIGNED_PROVENANCE_ENVELOPE_VERSION, manifest,
+          signature: { algorithm: PROVENANCE_SIGNATURE_ALGORITHM, canonicalization: PROVENANCE_CANONICALIZATION_ID, publicKey,
+            fingerprint: custody.key.fingerprint, signedAt, value } });
+        verifySignedPublicProvenance(envelope, { trustedPublicKeys: [custody.key.publicJwk], expectedSubject: expected });
+        result = controlWire(envelope);
+        insist(result.byteLength <= PRIVATE_PROVENANCE_LIMITS.publicEnvelope);
+      } finally {
+        lease.kms?.destroy();
+        lease.s3.destroy();
+      }
+      const after = await observeSignablePullRequest(session, expected, abortSignal);
+      insist(before.snapshot === after.snapshot);
+      await fresh(session, abortSignal);
+      signingCustody(session, "public-manifest");
+      return result;
+    }, 120_000);
+  } catch { throw new PrivateIdentityError(); }
+}
+
 const PAYLOAD_PREFIX = "payloads/captures/";
 function payloadSession(identity: PrivateRoleIdentity, purpose: "capture" | "ciphertext-verifier") {
   const session = sessions.get(identity);
@@ -271,9 +463,9 @@ function payloadSession(identity: PrivateRoleIdentity, purpose: "capture" | "cip
   return { session, binding, config: { region: REGION as "us-east-2", bucket: binding.aws.buckets.payload,
     prefix: PAYLOAD_PREFIX, serviceKeyArn: binding.aws.keys.serviceArn } };
 }
-function payloadPolicy(session: Session, key: string, versionId: string | undefined, retainUntil?: string) {
+function immutableObjectPolicy(session: Session, bucket: string, key: string, versionId: string | undefined, retainUntil?: string) {
   const { binding } = enrollment(session.installed);
-  const resource = `arn:aws:s3:::${binding.aws.buckets.payload}/${key}`;
+  const resource = `arn:aws:s3:::${bucket}/${key}`;
   const policy = JSON.parse(sessionPolicy(session.installed));
   if (versionId === undefined) {
     const retention = { StringEquals: { "s3:object-lock-mode": "GOVERNANCE" },
@@ -298,7 +490,8 @@ function payloadPolicy(session: Session, key: string, versionId: string | undefi
 }
 async function fresh(session: Session, signal: AbortSignal) {
   insist(!signal.aborted && !session.controller.signal.aborted && Date.now() < session.expires);
-  await nativeContext(session, signal); await pointer(session, signal);
+  await nativeContext(session, signal);
+  return await pointer(session, signal);
 }
 function clientKey(bytes: Uint8Array, keyArn: string) {
   const value = parseCanonical(bytes, PRIVATE_PROVENANCE_LIMITS.envelope, 5) as { header?: { kmsKeyArn?: unknown } };
@@ -327,7 +520,7 @@ export async function putPrivateRoleCiphertext(identity: PrivateRoleIdentity, by
       const writer = createPrivateCiphertextWriter(config, { region: REGION,
         async putObject(request) {
           await fresh(session, abortSignal);
-          const lease = await exchange(session, payloadPolicy(session, request.Key, undefined, admitted.retainUntil), abortSignal);
+          const lease = await exchange(session, immutableObjectPolicy(session, binding.aws.buckets.payload, request.Key, undefined, admitted.retainUntil), abortSignal);
           try {
             const scoped = { ...session, ...lease }; await pointer(scoped, abortSignal);
             insist(!abortSignal.aborted && Date.now() - captured <= binding.policy.clockSkewSeconds * 1000);
@@ -353,7 +546,7 @@ export async function inspectPrivateRoleCiphertext(identity: PrivateRoleIdentity
       const verifier = createPrivateCiphertextVerifier(config, { region: REGION,
         async getObject(request) {
           await fresh(session, abortSignal);
-          lease = await exchange(session, payloadPolicy(session, request.Key, request.VersionId), abortSignal);
+          lease = await exchange(session, immutableObjectPolicy(session, binding.aws.buckets.payload, request.Key, request.VersionId), abortSignal);
           await pointer({ ...session, ...lease }, abortSignal);
           insist(!abortSignal.aborted && captured <= Date.now() && Date.now() < captured + RETENTION_MS);
           const output = await lease.s3.send(new GetObjectCommand(request), { abortSignal }); const body = output.Body;
@@ -395,4 +588,590 @@ export async function inspectPrivateRoleCiphertext(identity: PrivateRoleIdentity
       }
     }, 30_000);
   } catch { throw new PrivateIdentityError(); }
+}
+
+type ApprovalRecord = ReturnType<typeof parsePrivateApprovalStateRecord>;
+function checkApprovalKey(key: string) {
+  insist(typeof key === "string" && /^approvals\/[0-9a-f]{64}\.json(?![\s\S])/.test(key));
+}
+function stateEtag(value: unknown): string {
+  insist(typeof value === "string" && /^"[\x21\x23-\x7e]{1,1022}"(?![\s\S])/.test(value));
+  return value;
+}
+function stateRecord(key: string, bytes: Uint8Array, epoch: number): ApprovalRecord {
+  const state = parsePrivateApprovalStateRecord(bytes);
+  insist(state.configEpoch === epoch && privateApprovalStateKey(state.delegationId, state.approvalId) === key);
+  return state;
+}
+function stateSession(identity: PrivateRoleIdentity) {
+  const session = sessions.get(identity);
+  insist(session && !session.controller.signal.aborted && Date.now() < session.expires);
+  const { binding, workload } = enrollment(session.installed); insist(workload.purpose === "read-broker");
+  return { session, binding };
+}
+function statePolicy(session: Session, key: string, operation: "read" | "create" | "replace") {
+  const { binding } = enrollment(session.installed);
+  const resource = `arn:aws:s3:::${binding.aws.buckets.state}/${key}`;
+  const policy = JSON.parse(sessionPolicy(session.installed));
+  if (operation !== "create") policy.Statement.push({ Effect: "Allow", Action: "s3:GetObject", Resource: resource });
+  if (operation !== "read") policy.Statement.push({ Effect: "Allow", Action: "s3:PutObject", Resource: resource,
+    Condition: { Null: { [operation === "create" ? "s3:if-none-match" : "s3:if-match"]: "false" },
+      StringEquals: { "s3:x-amz-server-side-encryption": "aws:kms",
+        "s3:x-amz-server-side-encryption-aws-kms-key-id": binding.aws.keys.serviceArn } } });
+  const actions = operation === "read" ? ["kms:Decrypt"] : operation === "create" ? ["kms:GenerateDataKey"]
+    : ["kms:Decrypt", "kms:GenerateDataKey"];
+  policy.Statement.push({ Effect: "Allow", Action: actions, Resource: binding.aws.keys.serviceArn,
+    Condition: { StringEquals: { "kms:ViaService": `s3.${REGION}.amazonaws.com`,
+      "kms:CallerAccount": binding.aws.accountId, "kms:EncryptionContext:aws:s3:arn": resource } } });
+  return JSON.stringify(policy);
+}
+function stateMetadata(output: Json, session: Session, checksum?: string) {
+  const { binding } = enrollment(session.installed); const value = normalizedObject(output);
+  insist(value.statusCode === 200 && text(value.VersionId, 1024) && value.VersionId !== "null"
+    && value.ChecksumType === "FULL_OBJECT" && typeof value.ChecksumSHA256 === "string"
+    && value.ServerSideEncryption === "aws:kms" && value.SSEKMSKeyId === binding.aws.keys.serviceArn
+    && (checksum === undefined || value.ChecksumSHA256 === checksum));
+  return { etag: stateEtag(output.ETag), versionId: value.VersionId };
+}
+async function readApprovalObject(session: Session, key: string, signal: AbortSignal) {
+  insist(!signal.aborted && Date.now() < session.expires);
+  const { binding } = enrollment(session.installed);
+  let output;
+  try {
+    output = await session.s3.send(new GetObjectCommand({ Bucket: binding.aws.buckets.state, Key: key,
+      ExpectedBucketOwner: binding.aws.accountId, ChecksumMode: "ENABLED" }), { abortSignal: signal });
+  } catch (error) {
+    const e = error as { name?: unknown; $metadata?: { httpStatusCode?: unknown } };
+    // A missing key is commonly 403 without ListBucket. Never turn that denial into absence.
+    if (!signal.aborted && e?.name === "NoSuchKey" && e.$metadata?.httpStatusCode === 404) return null;
+    throw new PrivateIdentityError();
+  }
+  const body = output.Body;
+  const destroy = () => { if (body && "destroy" in body && typeof body.destroy === "function") body.destroy(); };
+  signal.addEventListener("abort", destroy, { once: true });
+  try {
+    const metadata = stateMetadata(output, session);
+    insist(!signal.aborted && body && Symbol.asyncIterator in body && Number.isSafeInteger(output.ContentLength)
+      && output.ContentLength! > 0 && output.ContentLength! <= MAX_DOCUMENT);
+    const chunks: Buffer[] = []; let length = 0; let count = 0;
+    for await (const chunk of body as AsyncIterable<Uint8Array>) {
+      insist(!signal.aborted && Date.now() < session.expires && chunk instanceof Uint8Array && ++count <= MAX_DOCUMENT);
+      length += chunk.byteLength; insist(length <= MAX_DOCUMENT); chunks.push(Buffer.from(chunk));
+    }
+    const bytes = Buffer.concat(chunks);
+    insist(!signal.aborted && length === output.ContentLength
+      && createHash("sha256").update(bytes).digest("base64") === output.ChecksumSHA256);
+    const record = stateRecord(key, bytes, binding.epoch);
+    return { bytes, ...metadata, record };
+  } finally { signal.removeEventListener("abort", destroy); destroy(); }
+}
+function freshStateTime(state: ApprovalRecord, session: Session) {
+  const updated = Date.parse(state.updatedAt); const now = Date.now();
+  insist(updated <= now && now - updated <= enrollment(session.installed).binding.policy.clockSkewSeconds * 1000);
+}
+function stateTransition(prior: ApprovalRecord, next: ApprovalRecord) {
+  for (const key of ["approvalId", "delegationId", "approvalSha256", "configEpoch", "requestId"] as const) insist(prior[key] === next[key]);
+  insist(next.revision === prior.revision + 1 && Date.parse(next.updatedAt) >= Date.parse(prior.updatedAt));
+  if (prior.state === "available" && next.state === "reserved") {
+    insist(prior.operationId === null && next.operationId !== null && next.revocationSha256 === null);
+  } else {
+    insist(prior.operationId === next.operationId);
+    insist((prior.state === "available" || prior.state === "reserved") && next.state === "revoked"
+      || prior.state === "reserved" && (next.state === "spent" || next.state === "failed"));
+  }
+}
+function conditionalStateConflict(error: unknown) {
+  const e = error as { name?: unknown; $metadata?: { httpStatusCode?: unknown } };
+  return e?.name === "PreconditionFailed" && e.$metadata?.httpStatusCode === 412
+    || e?.name === "ConditionalRequestConflict" && e.$metadata?.httpStatusCode === 409;
+}
+/** Fixed state SDK capability; callers still need the authenticated approval/coordinator protocol. */
+export function createPrivateRoleApprovalStore(identity: PrivateRoleIdentity, signal?: AbortSignal): PrivateApprovalStore {
+  stateSession(identity); // Reject copied, disposed and wrong-role handles before creating a capability.
+  const run = async <T>(key: string, operation: "read" | "create" | "replace",
+    execute: (session: Session, abortSignal: AbortSignal) => Promise<T>): Promise<T> => {
+    const { session } = stateSession(identity); checkApprovalKey(key);
+    return bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      await fresh(session, abortSignal);
+      const lease = await exchange(session, statePolicy(session, key, operation), abortSignal);
+      try {
+        const scoped = { ...session, ...lease }; await pointer(scoped, abortSignal);
+        const value = await execute(scoped, abortSignal);
+        await fresh(scoped, abortSignal); return value;
+      } finally { lease.s3.destroy(); }
+    }, 30_000);
+  };
+  const write = async (key: string, supplied: Uint8Array, conditional: { kind: "create" } | { kind: "replace"; etag: string }) => {
+    try {
+      const { binding, session } = stateSession(identity); checkApprovalKey(key);
+      insist(supplied instanceof Uint8Array && supplied.byteLength > 0 && supplied.byteLength <= MAX_DOCUMENT);
+      const bytes = Buffer.from(supplied); const next = stateRecord(key, bytes, binding.epoch);
+      const etag = conditional.kind === "create" ? undefined : stateEtag(conditional.etag);
+      if (etag === undefined) insist(next.revision === 0 && next.operationId === null
+        && (next.state === "available" || next.state === "revoked" && next.requestId === null));
+      freshStateTime(next, session);
+      const result = await run(key, conditional.kind, async (scoped, abortSignal) => {
+        if (etag !== undefined) {
+          const prior = await readApprovalObject(scoped, key, abortSignal); insist(prior);
+          if (prior.etag !== etag) return "conflict";
+          stateTransition(prior.record, next);
+        }
+        await fresh(scoped, abortSignal); freshStateTime(next, scoped);
+        const checksum = createHash("sha256").update(bytes).digest("base64");
+        let output;
+        try {
+          output = await scoped.s3.send(new PutObjectCommand({ Bucket: binding.aws.buckets.state, Key: key,
+            ExpectedBucketOwner: binding.aws.accountId, Body: bytes, ContentLength: bytes.length,
+            ContentType: "application/json", ChecksumAlgorithm: "SHA256", ChecksumSHA256: checksum,
+            ServerSideEncryption: "aws:kms", SSEKMSKeyId: binding.aws.keys.serviceArn, BucketKeyEnabled: false,
+            ...(etag === undefined ? { IfNoneMatch: "*" } : { IfMatch: etag }) }), { abortSignal });
+        } catch (error) {
+          if (!abortSignal.aborted && conditionalStateConflict(error)) return "conflict";
+          throw new PrivateIdentityError();
+        }
+        return stateMetadata(output, scoped, checksum);
+      });
+      if (result === "conflict") throw new PrivateStateConflict();
+      return result.versionId;
+    } catch (error) { if (error instanceof PrivateStateConflict) throw error; throw new PrivateIdentityError(); }
+  };
+  return Object.freeze({
+    async read(key: string) {
+      const value = await run(key, "read", (session, abortSignal) => readApprovalObject(session, key, abortSignal));
+      return value === null ? null : { bytes: Buffer.from(value.bytes), etag: value.etag, versionId: value.versionId };
+    },
+    async create(key: string, bytes: Uint8Array) { await write(key, bytes, { kind: "create" }); },
+    replace: (key: string, etag: string, bytes: Uint8Array) => write(key, bytes, { kind: "replace", etag })
+  });
+}
+
+const workloadProof = z.object({
+  ...controlBase("bootstrap-workload-proof"), workloadId: controlId, challengeId: controlId,
+  nonce: z.string().regex(/^[A-Za-z0-9+/]{43}=$/), bodySha256: controlDigest,
+  origin: controlText(512), audience: controlText(1024)
+}).strict();
+
+export interface PrivateAuditAdmission {
+  readonly eventId: string;
+}
+type AuditSubmission = ReturnType<typeof verifyPrivateReadAuditSubmission>;
+type AuditConnection = { identity: PrivateRoleIdentity; expires: number; socket: TLSSocket; brokerClaims: JWTPayload };
+const auditAdmissions = new WeakMap<PrivateAuditAdmission, {
+  submission: AuditSubmission
+} & AuditConnection>();
+export type VerifiedPrivateAuditStorage = Readonly<Omit<z.infer<typeof privateAuditAckSchema>, "domain" | "version" | "canonicalization">>;
+const auditStorageEvidence = new WeakMap<VerifiedPrivateAuditStorage, AuditConnection & { eventAt: string }>();
+
+function auditContext(identity: PrivateRoleIdentity) {
+  const session = sessions.get(identity);
+  insist(session && !session.controller.signal.aborted && Date.now() < session.expires);
+  const { binding, workload } = enrollment(session.installed);
+  insist(workload.purpose === "audit");
+  const broker = binding.workloads.find((item) => item.purpose === "read-broker");
+  const endpoint = binding.endpoints.find((item) => item.purpose === "audit");
+  insist(broker && endpoint);
+  return { session, binding, workload, broker, endpoint, keys: controlKeyring(session.installed) };
+}
+function controlKeyring(installed: InstalledDeployment): PrivateControlKey[] {
+  return installed.keys.flatMap((key) => {
+    switch (key.purpose) {
+      case "deployment-root": case "requester-request": case "codex-read-approval": case "audit-ack": case "workload-transport":
+        return [{ ownerId: key.ownerId, purpose: key.purpose, publicKey: key.publicJwk,
+          notBefore: key.notBefore, notAfter: key.notAfter, revoked: key.revoked }];
+      default: return [];
+    }
+  });
+}
+function verifyAuditScope(body: Uint8Array, binding: InstalledDeployment["binding"], auditOwnerId: string,
+  brokerWorkloadId: string, keys: readonly PrivateControlKey[]) {
+  const route = inspectPrivateReadAuditSubmission(body);
+  const repository = binding.repositories.find((repo) => repo.nameWithOwner === route.repository);
+  insist(repository);
+  const observation: PrivateReadObservation = { configEpoch: binding.epoch, approvalMaxSeconds: binding.policy.approvalMaxSeconds,
+    repositoryId: repository.id, repository: repository.nameWithOwner, requesterId: route.actorId,
+    auditOwnerId, auditBucket: binding.aws.buckets.audit, auditPrefix: "events/", brokerWorkloadId, keys };
+  const submission = verifyPrivateReadAuditSubmission(body, observation, new Date(), binding.policy.clockSkewSeconds);
+  if (!submission.revoked) {
+    const actor = binding.principals.find((p) => p.kind === "requester" && p.id === route.actorId);
+    insist(actor && actor.repositoryIds.includes(repository.id) && submission.event.purposeId
+      && actor.purposeIds.includes(submission.event.purposeId)
+      && submission.categoryIds.every((category) => actor.categoryIds.includes(category)));
+  }
+  return { observation, submission };
+}
+function requireAuditSocket(socket: TLSSocket, expectedSpkiSha256: string) {
+  insist(socket instanceof TLSSocket && socket.encrypted && !socket.destroyed && socket.getProtocol());
+  const certificate = socket.getX509Certificate();
+  insist(certificate && createHash("sha256").update(certificate.publicKey.export({ type: "spki", format: "der" }))
+    .digest("hex") === expectedSpkiSha256);
+}
+
+/** Fixed TLS ingress boundary for the read-broker audit sender. HTTP framing remains a bounded caller responsibility. */
+export function createPrivateReadAuditIngress(identity: PrivateRoleIdentity, signal?: AbortSignal) {
+  const { session, binding, workload, broker, endpoint, keys } = auditContext(identity);
+  const audience = `${endpoint.origin}/audit`;
+  const challenges = new WeakMap<TLSSocket, { challengeId: string; nonce: string; expires: number }>();
+  function challenge(socket: TLSSocket) {
+    auditContext(identity); requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+    insist(!signal?.aborted && (challenges.get(socket)?.expires ?? 0) <= Date.now());
+    const state = { challengeId: randomUUID(), nonce: randomBytes(32).toString("base64"),
+      expires: Math.min(Date.now() + binding.policy.challengeMaxSeconds * 1000, session.expires) };
+    challenges.set(socket, state);
+    return Object.freeze({ challengeId: state.challengeId, nonce: state.nonce, origin: endpoint.origin, audience });
+  }
+  async function admit(socket: TLSSocket, token: string, proof: Uint8Array, body: Uint8Array,
+    requestSignal?: AbortSignal): Promise<PrivateAuditAdmission> {
+    try {
+      requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+      const pending = challenges.get(socket);
+      insist(pending && Date.now() < pending.expires);
+      challenges.delete(socket); // Spend the challenge before any await or provider observation.
+      insist(body instanceof Uint8Array && body.byteLength > 0 && body.byteLength <= 65_536
+        && proof instanceof Uint8Array && proof.byteLength > 0 && proof.byteLength <= MAX_DOCUMENT);
+      const ownedBody = Buffer.from(body); const ownedProof = Buffer.from(proof);
+      const close = new AbortController();
+      const abort = () => close.abort();
+      socket.once("close", abort);
+      try {
+        return await bounded([close.signal, session.controller.signal, ...(signal ? [signal] : []), ...(requestSignal ? [requestSignal] : [])], async (abortSignal) => {
+          const signed = verifyPrivateControl(ownedProof, workloadProof, "workload-transport", keys, new Date());
+          const p = signed.payload;
+          insist(signed.ownerId === broker.id && signed.fingerprint === broker.transportKeyFingerprint && p.workloadId === broker.id
+            && p.challengeId === pending.challengeId && p.nonce === pending.nonce && p.origin === endpoint.origin
+            && p.audience === audience && p.bodySha256 === controlHash(ownedBody));
+          const claims = await verifyToken(token, session.installed, abortSignal, { audience, workloadId: broker.id });
+          await fresh(session, abortSignal);
+          await nativeContext({ ...session, claims, runId: String(claims.run_id), attempt: String(claims.run_attempt) }, abortSignal, broker.id);
+          await fresh(session, abortSignal);
+          const expires = Math.min(pending.expires, claims.exp! * 1000, session.expires);
+          insist(!abortSignal.aborted && Date.now() < expires);
+          requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+          const { submission } = verifyAuditScope(ownedBody, binding, workload.id, broker.id, keys);
+          insist(Date.now() < expires);
+          const admitted = Object.freeze({ eventId: submission.event.eventId });
+          auditAdmissions.set(admitted, { identity, submission, expires, socket, brokerClaims: claims });
+          return admitted;
+        });
+      } finally { socket.removeListener("close", abort); }
+    } catch { throw new PrivateIdentityError(); }
+  }
+  return Object.freeze({ origin: endpoint.origin, challenge, admit });
+}
+
+function closeAuditResourceOnAbort(signal: AbortSignal, dispose: () => void): () => void {
+  let closed = false;
+  let cleanupFailed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { dispose(); }
+    catch { cleanupFailed = true; }
+  };
+  if (signal.aborted) close();
+  else signal.addEventListener("abort", close, { once: true });
+  return () => {
+    signal.removeEventListener("abort", close);
+    close();
+    insist(!cleanupFailed);
+  };
+}
+
+/** Fixed audit-only storage. A successful result is verified storage evidence, not a signed acknowledgment. */
+export async function persistPrivateRoleAuditEvent(identity: PrivateRoleIdentity, admission: PrivateAuditAdmission,
+  signal?: AbortSignal): Promise<VerifiedPrivateAuditStorage> {
+  try {
+    const { session, binding, broker, endpoint } = auditContext(identity);
+    const admitted = auditAdmissions.get(admission);
+    insist(admitted && admitted.identity === identity && Date.now() < admitted.expires);
+    auditAdmissions.delete(admission); // Do not retry an ambiguous immutable write.
+    const { submission, expires, socket, brokerClaims } = admitted;
+    requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+    const { eventBytes, event } = submission;
+    const bucket = binding.aws.buckets.audit;
+    const object = { Bucket: bucket, Key: `events/${event.eventId}.json`, ExpectedBucketOwner: binding.aws.accountId };
+    const checksum = createHash("sha256").update(eventBytes).digest("base64");
+    // Safe HTTP values; the state version and digest are private audit evidence.
+    const metadata = { "state-version": Buffer.from(submission.stateVersionId, "utf8").toString("base64url"),
+      "state-sha256": submission.stateSha256, "state-key": submission.stateKey };
+    const closed = new AbortController();
+    const close = () => closed.abort();
+    socket.once("close", close);
+    try { return await bounded([closed.signal, session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      const now = () => {
+        const time = Date.now();
+        insist(!abortSignal.aborted && !socket.destroyed && time < expires && Date.parse(event.at) <= time
+          && time - Date.parse(event.at) <= binding.policy.clockSkewSeconds * 1000);
+        return time;
+      };
+      await fresh(session, abortSignal);
+      const recordedAt = new Date(now()).toISOString();
+      const retain = new Date(Date.parse(recordedAt) + binding.policy.auditDays * 86_400_000);
+      const retainUntil = retain.toISOString();
+      const write = await exchange(session, immutableObjectPolicy(session, bucket, object.Key, undefined, retainUntil), abortSignal);
+      const closeWrite = closeAuditResourceOnAbort(abortSignal, () => write.s3.destroy());
+      let versionId: string;
+      try {
+        insist(!abortSignal.aborted);
+        const scoped = { ...session, ...write }; await pointer(scoped, abortSignal);
+        await nativeContext({ ...session, claims: brokerClaims, runId: String(brokerClaims.run_id),
+          attempt: String(brokerClaims.run_attempt) }, abortSignal, broker.id);
+        await pointer(scoped, abortSignal); now();
+        const result = await write.s3.send(new PutObjectCommand({ ...object, IfNoneMatch: "*", Body: eventBytes,
+          ContentType: "application/json", ContentLength: eventBytes.byteLength, ChecksumAlgorithm: "SHA256", ChecksumSHA256: checksum,
+          ServerSideEncryption: "aws:kms", SSEKMSKeyId: binding.aws.keys.serviceArn, BucketKeyEnabled: false,
+          ObjectLockMode: "GOVERNANCE", ObjectLockRetainUntilDate: retain, Metadata: metadata }), { abortSignal });
+        versionId = stateMetadata(result, scoped, checksum).versionId;
+        // Exact version subsequently becomes part of an IAM policy.
+        insist(!versionId.includes("${"));
+        now();
+      } finally { closeWrite(); }
+      await fresh(session, abortSignal);
+      const read = await exchange(session, immutableObjectPolicy(session, bucket, object.Key, versionId), abortSignal);
+      const closeRead = closeAuditResourceOnAbort(abortSignal, () => read.s3.destroy());
+      try {
+        insist(!abortSignal.aborted);
+        const scoped = { ...session, ...read }; await pointer(scoped, abortSignal); now();
+        const reference = { ...object, VersionId: versionId };
+        const result = await read.s3.send(new GetObjectCommand({ ...reference, ChecksumMode: "ENABLED" }), { abortSignal });
+        const body = result.Body;
+        const closeBody = closeAuditResourceOnAbort(abortSignal, () => {
+          if (body && "destroy" in body && typeof body.destroy === "function") body.destroy();
+        });
+        try {
+          insist(!abortSignal.aborted && stateMetadata(result, scoped, checksum).versionId === versionId
+            && result.ContentLength === eventBytes.byteLength && result.Metadata
+            && Object.keys(result.Metadata).length === Object.keys(metadata).length
+            && Object.entries(metadata).every(([key, value]) => result.Metadata?.[key] === value)
+            && body && Symbol.asyncIterator in body);
+          const parts: Buffer[] = []; let length = 0;
+          for await (const chunk of body as AsyncIterable<Uint8Array>) {
+            now(); insist(chunk instanceof Uint8Array && chunk.byteLength > 0);
+            length += chunk.byteLength; insist(length <= eventBytes.byteLength); parts.push(Buffer.from(chunk));
+          }
+          insist(Buffer.concat(parts).equals(eventBytes)); now();
+        } finally { closeBody(); }
+        now();
+        const retention = await read.s3.send(new GetObjectRetentionCommand(reference), { abortSignal });
+        insist(retention.$metadata.httpStatusCode === 200 && retention.Retention?.Mode === "GOVERNANCE"
+          && retention.Retention.RetainUntilDate?.getTime() === retain.getTime());
+        await fresh(scoped, abortSignal);
+      } finally { closeRead(); }
+      now();
+      requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+      now();
+      const evidence = Object.freeze({ eventId: event.eventId, eventSha256: controlHash(eventBytes),
+        operationId: event.operationId, phase: event.phase, recordedAt, retainUntil, configEpoch: event.configEpoch,
+        storage: Object.freeze({ region: REGION, bucket, key: object.Key, versionId }) });
+      auditStorageEvidence.set(evidence, { identity, expires, socket, brokerClaims, eventAt: event.at });
+      return evidence;
+    }, 30_000); }
+    finally { socket.removeListener("close", close); }
+  } catch { throw new PrivateIdentityError(); }
+}
+
+/** The enrolled audit worker may sign only a recent, locally verified and unused storage result. */
+export async function signPrivateRoleAuditAck(identity: PrivateRoleIdentity, evidence: VerifiedPrivateAuditStorage,
+  signal?: AbortSignal): Promise<Buffer> {
+  try {
+    const { session, binding, workload, broker, endpoint, keys } = auditContext(identity);
+    const stored = auditStorageEvidence.get(evidence);
+    insist(stored && stored.identity === identity);
+    auditStorageEvidence.delete(evidence);
+    const { socket, brokerClaims, eventAt, expires } = stored;
+    const confirm = () => {
+      const time = Date.now();
+      requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+      insist(time < expires && Date.parse(eventAt) <= time && time - Date.parse(eventAt) <= binding.policy.clockSkewSeconds * 1000
+        && evidence.configEpoch === binding.epoch && evidence.storage.bucket === binding.aws.buckets.audit
+        && evidence.storage.key === `events/${evidence.eventId}.json` && Date.parse(evidence.recordedAt) <= time
+        && Date.parse(evidence.retainUntil) === Date.parse(evidence.recordedAt) + binding.policy.auditDays * 86_400_000
+        && time < Date.parse(evidence.retainUntil));
+    };
+    confirm();
+    const custody = signingCustody(session, "audit-ack");
+    const closed = new AbortController();
+    const close = () => closed.abort();
+    socket.once("close", close);
+    try {
+      return await bounded([closed.signal, session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+        await fresh(session, abortSignal); confirm();
+        const lease = await exchange(session, custodyPolicy(session, custody), abortSignal, true);
+        try {
+          const { privateKey } = await unwrapSigningKey(session, { ...session, ...lease }, lease.kms, custody, abortSignal);
+          await nativeContext({ ...session, claims: brokerClaims, runId: String(brokerClaims.run_id),
+            attempt: String(brokerClaims.run_attempt) }, abortSignal, broker.id);
+          await fresh(session, abortSignal); confirm();
+          insist(!abortSignal.aborted && Date.now() < lease.expires);
+          signingCustody(session, "audit-ack");
+          const payload = privateAuditAckSchema.parse({
+            domain: "bootstrap-private-audit-ack", version: 1, canonicalization: "sorted-json-v1", ...evidence
+          });
+          const acknowledged = controlWire({ payload, signature: { keyFingerprint: custody.key.fingerprint,
+            value: sign(null, controlWire(payload), privateKey).toString("base64") } });
+          const verified = verifyPrivateControl(acknowledged, privateAuditAckSchema, "audit-ack", keys, new Date());
+          insist(verified.ownerId === workload.id && verified.fingerprint === custody.key.fingerprint);
+          return acknowledged;
+        } finally {
+          lease.kms?.destroy();
+          lease.s3.destroy();
+        }
+      }, 30_000);
+    } finally { socket.removeListener("close", close); }
+  } catch { throw new PrivateIdentityError(); }
+}
+
+const auditChallengeSchema = z.object({
+  challengeId: controlId, nonce: z.string().regex(/^[A-Za-z0-9+/]{43}=$/).refine((value) => Buffer.from(value, "base64").toString("base64") === value),
+  origin: controlText(512), audience: controlText(1024)
+}).strict();
+
+function requirePinnedAuditPeer(socket: TLSSocket, expectedPin: string) {
+  insist(socket.authorized && !socket.destroyed && socket.getProtocol());
+  const certificate = socket.getPeerX509Certificate();
+  insist(certificate && createHash("sha256").update(certificate.publicKey.export({ type: "spki", format: "der" }))
+    .digest("hex") === expectedPin);
+}
+
+async function readAuditHttpResponse(response: IncomingMessage, socket: TLSSocket, signal: AbortSignal, challenge: boolean) {
+  const headers = response.headersDistinct;
+  const lengths = headers["content-length"];
+  insist(response.socket === socket && response.statusCode === 200 && response.httpVersion === "1.1"
+    && headers["content-type"]?.length === 1 && headers["content-type"][0] === "application/json"
+    && headers["transfer-encoding"] === undefined && headers["content-encoding"] === undefined
+    && headers["trailer"] === undefined && (!challenge || !headers.connection?.some((value) => /(?:^|,)\s*close\s*(?:,|$)/i.test(value)))
+    && lengths?.length === 1 && /^[1-9][0-9]{0,4}$/.test(lengths[0]!));
+  const length = Number(lengths[0]);
+  insist(length <= MAX_DOCUMENT);
+  const bytes = Buffer.alloc(length);
+  let offset = 0;
+  for await (const chunk of response) {
+    insist(!signal.aborted && Buffer.isBuffer(chunk) && chunk.byteLength > 0 && offset + chunk.byteLength <= bytes.length);
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  insist(!signal.aborted && response.complete && response.rawTrailers.length === 0 && offset === bytes.length);
+  return bytes;
+}
+
+type AuditHttpSend =
+  | { path: "/challenge"; body: Buffer }
+  | { path: "/audit"; body: Buffer; token: string; proof: Buffer; socket: TLSSocket; expires: number };
+
+function postPrivateAudit(endpoint: URL, pin: string, agent: HttpsAgent, input: AuditHttpSend,
+  signal: AbortSignal): Promise<{ socket: TLSSocket; bytes: Buffer }> {
+  return new Promise((resolve, reject) => {
+    let socket: TLSSocket | undefined;
+    let response: IncomingMessage | undefined;
+    const req = httpsRequest({ protocol: "https:", hostname: endpoint.hostname.replace(/^\[|\]$/g, ""), port: endpoint.port || 443,
+      path: input.path, method: "POST", agent, signal, rejectUnauthorized: true,
+      headers: { Host: endpoint.host, "Content-Length": input.body.byteLength,
+        ...(input.path === "/audit" ? { "Content-Type": "application/json" } : {}) }
+    }, (message) => {
+      response = message;
+      const peer = socket;
+      if (!peer) { fail(); return; }
+      void readAuditHttpResponse(message, peer, signal, input.path === "/challenge").then(
+        (bytes) => resolve({ socket: peer, bytes }), fail
+      );
+    });
+    function fail() {
+      response?.destroy();
+      req.destroy();
+      reject(new PrivateIdentityError());
+    }
+    req.once("error", fail);
+    req.once("socket", (candidate) => {
+      if (!(candidate instanceof TLSSocket) || signal.aborted || candidate.destroyed
+        || (input.path === "/audit" && candidate !== input.socket)) { fail(); return; }
+      socket = candidate;
+      const write = () => {
+        try {
+          insist(!signal.aborted);
+          requirePinnedAuditPeer(candidate, pin);
+          if (input.path === "/audit") {
+            // Do not attach credentials or send bytes on a replacement or unverified TLS connection.
+            insist(Date.now() < input.expires);
+            req.setHeader("Authorization", `Bearer ${input.token}`);
+            req.setHeader("X-Bootstrap-Workload-Proof", input.proof.toString("base64"));
+          }
+          req.end(input.body);
+        } catch { fail(); }
+      };
+      if (candidate.authorized && candidate.getProtocol()) write();
+      else candidate.once("secureConnect", write);
+    });
+  });
+}
+
+/** Fixed audit port for the enrolled broker. It accepts no target, trust override or arbitrary signing callback. */
+export function createPrivateRoleReadBrokerAudit(identity: PrivateRoleIdentity, signal?: AbortSignal): PrivateReadPorts["audit"] {
+  const { session, binding } = stateSession(identity);
+  const { workload } = enrollment(session.installed);
+  const audit = binding.workloads.find((item) => item.purpose === "audit");
+  const endpoint = binding.endpoints.find((item) => item.purpose === "audit");
+  insist(audit && endpoint);
+  const target = new URL(endpoint.origin);
+  const audience = `${endpoint.origin}/audit`;
+  const keys = controlKeyring(session.installed);
+  signingCustody(session, "workload-transport");
+
+  return async (event, evidence) => {
+    try {
+      const body = encodePrivateReadAuditSubmission(event, evidence);
+      const { observation, submission } = verifyAuditScope(body, binding, audit.id, workload.id, keys);
+      const custody = signingCustody(session, "workload-transport");
+      return await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+        await fresh(session, abortSignal);
+        const agent = new HttpsAgent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1, maxCachedSessions: 0 });
+        try {
+          const challengedAt = Date.now();
+          const challengeReply = await postPrivateAudit(target, endpoint.tlsSpkiSha256, agent,
+            { path: "/challenge", body: Buffer.alloc(0) }, abortSignal);
+          const challenge = auditChallengeSchema.parse(parsePrivateControl(challengeReply.bytes));
+          insist(challenge.origin === endpoint.origin && challenge.audience === audience);
+          const challengeDeadline = Math.min(challengedAt + binding.policy.challengeMaxSeconds * 1000, session.expires);
+          const stillAdmitted = () => {
+            insist(!abortSignal.aborted && Date.now() < challengeDeadline);
+            requirePinnedAuditPeer(challengeReply.socket, endpoint.tlsSpkiSha256);
+          };
+          stillAdmitted();
+          const inputs = runtime(audience);
+          insist(inputs.runId === session.runId && inputs.attempt === session.attempt && inputs.githubToken === session.githubToken);
+          const tokenResponse = await json(inputs.tokenUrl, inputs.requestToken, abortSignal, MAX_DOCUMENT + 1024);
+          const token = tokenResponse.value;
+          insist(text(token, MAX_DOCUMENT));
+          const claims = await verifyToken(token, session.installed, abortSignal, { runId: session.runId, attempt: session.attempt, audience });
+          await nativeContext({ ...session, claims }, abortSignal);
+          await fresh(session, abortSignal);
+          stillAdmitted();
+          const lease = await exchange(session, custodyPolicy(session, custody), abortSignal, true);
+          let sendDeadline = Math.min(challengeDeadline, claims.exp! * 1000, lease.expires, Date.parse(custody.key.notAfter));
+          let proof: Buffer;
+          try {
+            const { privateKey } = await unwrapSigningKey(session, { ...session, ...lease }, lease.kms, custody, abortSignal);
+            const current = await fresh(session, abortSignal);
+            sendDeadline = Math.min(sendDeadline, Date.parse(current.pointer.validUntil));
+            stillAdmitted();
+            signingCustody(session, "workload-transport");
+            insist(Date.now() < sendDeadline);
+            const payload = workloadProof.parse({ domain: "bootstrap-workload-proof", version: 1, canonicalization: "sorted-json-v1",
+              workloadId: workload.id, challengeId: challenge.challengeId, nonce: challenge.nonce,
+              origin: challenge.origin, audience: challenge.audience, bodySha256: controlHash(body) });
+            proof = controlWire({ payload, signature: { keyFingerprint: custody.key.fingerprint,
+              value: sign(null, controlWire(payload), privateKey).toString("base64") } });
+          } finally { lease.kms?.destroy(); lease.s3.destroy(); }
+          stillAdmitted();
+          insist(Date.now() < sendDeadline);
+          const reply = await postPrivateAudit(target, endpoint.tlsSpkiSha256, agent,
+            { path: "/audit", body, token, proof, socket: challengeReply.socket, expires: sendDeadline }, abortSignal);
+          await fresh(session, abortSignal);
+          const ack = verifyPrivateReadAuditAck(reply.bytes, submission.eventBytes, observation, new Date());
+          insist(!abortSignal.aborted && ack.storage.key === `events/${submission.event.eventId}.json`
+            && text(ack.storage.versionId, 1024) && ack.storage.versionId !== "null"
+            && Date.parse(ack.retainUntil) === Date.parse(ack.recordedAt) + binding.policy.auditDays * 86_400_000);
+          return reply.bytes;
+        } finally { agent.destroy(); }
+      }, 60_000);
+    } catch { throw new PrivateIdentityError(); }
+  };
 }

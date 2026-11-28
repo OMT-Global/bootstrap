@@ -10,6 +10,7 @@ import { NODE_ISOLATION_IMAGE } from "../src/isolation/node-profile.js";
 const exec = promisify(execFile);
 
 it("pulls the same immutable image as the Node backend in both hosted entry points", async () => {
+  expect(NODE_ISOLATION_IMAGE).toBe("mcr.microsoft.com/devcontainers/javascript-node@sha256:7f53703699da429555e7eebed7047e12823dac65508831413b5485e4566c00a8");
   const workflow = parse(await readFile(".github/workflows/fleet-isolation-validation.yml", "utf8"));
   const pull = workflow.jobs["isolated-node-validation"].steps.find((step: { run?: string }) => step.run?.includes("docker pull"));
   expect(pull.run).toContain(`image='${NODE_ISOLATION_IMAGE}'`);

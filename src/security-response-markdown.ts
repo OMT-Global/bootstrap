@@ -1,10 +1,8 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import type { Node } from "commonmark";
-
-const commonmark: typeof import("commonmark") = createRequire(import.meta.url)("commonmark");
+import { commonmark } from "./commonmark-runtime.js";
 
 export const MAX_POLICY_MARKDOWN_BYTES = 65_536;
 export const MAX_POLICY_MARKDOWN_LINES = 2_048;

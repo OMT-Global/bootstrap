@@ -408,7 +408,9 @@ export async function withFleetReadBroker<T>(socket: Socket, signal: AbortSignal
 }
 
 /** The trusted launcher supplies the other endpoint and the credential-owner handler. */
-export async function serveFleetReadBroker(socket: Socket, handler: BrokerEndpoint): Promise<void> {
+export async function serveFleetReadBroker(
+  socket: Socket, handler: BrokerEndpoint, options: { requireClose?: boolean } = {}
+): Promise<void> {
   own(socket);
   const closed = new AbortController();
   const onClose = () => closed.abort();
@@ -456,7 +458,7 @@ export async function serveFleetReadBroker(socket: Socket, handler: BrokerEndpoi
     }
     throw failure("request-limit");
   } catch {
-    if (!closed.signal.aborted) {
+    if (options.requireClose || !closed.signal.aborted) {
       assertInvocation(clock);
       throw failure("broker-protocol");
     }

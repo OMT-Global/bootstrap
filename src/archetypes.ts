@@ -1,6 +1,6 @@
 import path from "node:path";
-import { readFileSync } from "node:fs";
 
+import { issueHygieneScript } from "./issue-hygiene-source.js";
 import { dedent, indentBlock, yamlList } from "./lib/text.js";
 import { stringifyManifest } from "./manifest.js";
 import { formatRunsOn, resolveRunsOn } from "./runners.js";
@@ -3451,10 +3451,6 @@ function issueHygieneWorkflow(manifest: BootstrapManifest): string {
               if-no-files-found: error
               retention-days: 30
   `;
-}
-
-function issueHygieneScript(): string {
-  return readFileSync(new URL("../scripts/ci/report-issue-hygiene.mjs", import.meta.url), "utf8");
 }
 
 function extendedWorkflow(manifest: BootstrapManifest): string {

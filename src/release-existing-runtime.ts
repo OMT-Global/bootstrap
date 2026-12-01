@@ -1,7 +1,8 @@
-import { createPrivateKey, sign } from "node:crypto";
+import { createPrivateKey } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { gitHubAppJwt } from "./github-app-jwt.js";
 import { z } from "zod";
 import { withScopedInstallationToken } from "./github-installation-token.js";
 import { readGitHubExactTag, readGitHubPublicationApproval } from "./github-approval-reader.js";
@@ -71,13 +72,7 @@ const configSchema = z.object({
 /** Source-only signing entry. The separately provisioned App key and JWT stay in
  * this process; neither is printed or written to disk. */
 export function releaseAppJwt(privateKey: string, appId: number, now = Date.now()): string {
-  const key = createPrivateKey(privateKey);
-  if (key.asymmetricKeyType !== "rsa" || (key.asymmetricKeyDetails?.modulusLength ?? 0) < 2048 ||
-      !Number.isSafeInteger(appId) || appId < 1 || !Number.isFinite(now)) throw new Error("Release App key unavailable.");
-  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const seconds = Math.floor(now / 1000);
-  const content = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ iat: seconds - 60, exp: seconds + 540, iss: String(appId) })}`;
-  return `${content}.${sign("RSA-SHA256", Buffer.from(content), key).toString("base64url")}`;
+  return gitHubAppJwt(createPrivateKey(privateKey), appId, now);
 }
 
 /** Guarded Bootstrap workflow consumer. Environment policy, trusted runtime and

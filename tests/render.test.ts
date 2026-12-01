@@ -505,10 +505,13 @@ describe("renderManagedFiles", () => {
     expect(prWorkflow?.contents).toContain("validate-pr-description=${{ needs.validate-pr-description.result }}");
   });
 
-  it("renders an AI attestation caller workflow when enabled", () => {
+  it.each([
+    { name: "bootstrap", target: "./.github/workflows/ai-attestation-reusable.yml" },
+    { name: "attested-repo", target: "OMT-Global/bootstrap/.github/workflows/ai-attestation-reusable.yml@3957b839d2494d2472b2bcaf1e297da5c2173a58" }
+  ])("documents the AI attestation workflow used by $name", ({ name, target }) => {
     const manifest = normalizeManifest({
       project: {
-        name: "attested-repo",
+        name,
         owner: "OMT-Global"
       },
       archetype: {
@@ -520,7 +523,7 @@ describe("renderManagedFiles", () => {
           provider: "OpenAI",
           model: "gpt-5.4",
           promptHash: "sha256:abc123",
-          reusableWorkflowRef: "refs/tags/bootstrap-v1"
+          reusableWorkflowRef: "3957b839d2494d2472b2bcaf1e297da5c2173a58"
         }
       }
     });
@@ -531,9 +534,9 @@ describe("renderManagedFiles", () => {
     const onboarding = files.find((file) => file.path === "docs/bootstrap/onboarding.md");
 
     expect(attestationWorkflow?.contents).toContain("name: AI Attestation");
-    expect(attestationWorkflow?.contents).toContain(
-      "uses: OMT-Global/bootstrap/.github/workflows/ai-attestation-reusable.yml@refs/tags/bootstrap-v1"
-    );
+    expect(parseDocument(attestationWorkflow!.contents).getIn(["jobs", "attest", "uses"])).toBe(target);
+    expect(readme?.contents).toContain(`\`${target}\``);
+    expect(onboarding?.contents).toContain(`\`${target}\``);
     expect(attestationWorkflow?.contents).toContain(
       "ai_provider: ${{ vars.AI_ATTESTATION_PROVIDER || 'OpenAI' }}"
     );

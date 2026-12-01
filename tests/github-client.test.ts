@@ -7,6 +7,24 @@ const endpoint = "/repos/acme/example/environments/release-publish";
 const notFound = { message: "Not Found", documentation_url: "https://docs.github.com/rest", status: "404" };
 const environment = { name: "release-publish", protection_rules: [] };
 
+describe("GitHub CLI availability", () => {
+  it("preserves permission errors and exceptions from authentication and API calls", async () => {
+    const denied = Object.assign(new Error("permission denied"), { code: "EACCES", syscall: "spawn gh", path: "gh" });
+    const runner = async () => { throw denied; };
+    await expect(new GitHubClient({ runner }).isAvailable()).rejects.toBe(denied);
+
+    const absent = Object.assign(new Error("gh disappeared"), { code: "ENOENT", syscall: "spawn gh", path: "gh" });
+    const client = new GitHubClient({ runner: async () => { throw absent; } });
+    await expect(client.isAuthenticated()).rejects.toBe(absent);
+    await expect(client.api("GET", "/user")).rejects.toBe(absent);
+  });
+
+  it("preserves a missing working directory as an error", async () => {
+    const client = new GitHubClient({ cwd: "/nonexistent-bootstrap-test-directory/checkout" });
+    await expect(client.isAvailable()).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
 function response(status: number, body: unknown, overrides: Partial<CommandResult> = {}): CommandResult {
   return {
     stdout: `HTTP/2.0 ${status} ${status === 200 ? "OK" : status === 404 ? "Not Found" : "Error"}\nContent-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(body)}`,

@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
@@ -6,6 +9,34 @@ import { describe, expect, it } from "vitest";
 const execFileAsync = promisify(execFile);
 const tsx = new URL("../node_modules/.bin/tsx", import.meta.url).pathname;
 const cli = new URL("../src/cli.ts", import.meta.url).pathname;
+
+describe("source-release plan", () => {
+  const plan = (directory: string) => execFileAsync(process.execPath, [
+    "--import", "tsx", cli, "plan", "--manifest", "./project.bootstrap.yaml", "--target", "."
+  ], { env: { PATH: directory, HOME: directory } });
+
+  it("prints a static plan with no GitHub CLI on PATH", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "bootstrap-plan-no-gh-"));
+    try {
+      const { stdout } = await plan(directory);
+      expect(stdout).toContain("GitHub plan is static because gh is unavailable or not authenticated");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32").each(["missing interpreter", "dangling symlink"])("reports a broken gh installation (%s)", async problem => {
+    const directory = await mkdtemp(path.join(tmpdir(), "bootstrap-plan-broken-gh-"));
+    try {
+      const executable = path.join(directory, "gh");
+      if (problem === "dangling symlink") await symlink("missing-gh", executable);
+      else await writeFile(executable, "#!/nonexistent-bootstrap-test-interpreter\n", { mode: 0o755 });
+      await expect(plan(directory)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("ENOENT") });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("CLI help", () => {
   it("exposes a read-only observed inventory with explicit source selectors", async () => {

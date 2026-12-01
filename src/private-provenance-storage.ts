@@ -191,20 +191,20 @@ export function createPrivateCiphertextVerifier(config: PrivateCiphertextConfig,
     getObject = checked.getObject.bind(transport);
     getRetention = checked.getObjectRetention.bind(transport);
   } catch { throw new PrivateStorageError(); }
-  return Object.freeze({
-    async inspect(storage: PrivateCiphertextStorage): Promise<PrivateCiphertextInspection> {
-      return boundedOperation(async (signal) => {
-        const address = objectAddress(fixed, storage);
-        const result = getResponse.parse(await getObject(Object.freeze({ ...address, ChecksumMode: "ENABLED" }), signal));
-        assert(result.VersionId === address.VersionId && result.SSEKMSKeyId === fixed.serviceKeyArn);
-        const body = envelope(await readBody(result.Body, result.ContentLength, signal), fixed.serviceKeyArn);
-        const hash = sha256(body);
-        assert(hash.toString("base64") === result.ChecksumSHA256);
-        const retained = retentionResponse.parse(await getRetention(address, signal));
-        assert(!signal.aborted);
-        return Object.freeze({ sha256: hash.toString("hex"), mode: retained.Retention.Mode,
-          retainUntil: retained.Retention.RetainUntilDate, sseKeyArn: result.SSEKMSKeyId });
-      });
-    }
-  });
+  async function read(storage: PrivateCiphertextStorage) {
+    return boundedOperation(async (signal) => {
+      const address = objectAddress(fixed, storage);
+      const result = getResponse.parse(await getObject(Object.freeze({ ...address, ChecksumMode: "ENABLED" }), signal));
+      assert(result.VersionId === address.VersionId && result.SSEKMSKeyId === fixed.serviceKeyArn);
+      const bytes = envelope(await readBody(result.Body, result.ContentLength, signal), fixed.serviceKeyArn);
+      const hash = sha256(bytes);
+      assert(hash.toString("base64") === result.ChecksumSHA256);
+      const retained = retentionResponse.parse(await getRetention(address, signal));
+      assert(!signal.aborted);
+      const inspection: PrivateCiphertextInspection = Object.freeze({ sha256: hash.toString("hex"), mode: retained.Retention.Mode,
+        retainUntil: retained.Retention.RetainUntilDate, sseKeyArn: result.SSEKMSKeyId });
+      return { bytes, inspection };
+    });
+  }
+  return Object.freeze({ read, async inspect(storage: PrivateCiphertextStorage) { return (await read(storage)).inspection; } });
 }

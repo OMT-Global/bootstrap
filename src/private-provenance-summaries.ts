@@ -13,19 +13,37 @@ const summaryBundle = z.object({
     .min(1).max(PRIVATE_PROVENANCE_LIMITS.entries)
 }).strict();
 
-/** Capture supplies its authenticated producer and admitted revision. Reads check the stored summary shape. */
-export function verifyPrivateSummaryShape(bytes: Uint8Array, capture?: {
-  readonly admittedRevision: string;
-  readonly producer: { readonly reviewerId?: string | undefined };
-}) {
+interface SummaryRegistry {
+  issueRefs: readonly string[];
+  reviewerIds: readonly string[];
+  checkIds: readonly string[];
+}
+
+type SummaryProducer = { readonly reviewerId?: string | undefined };
+type SummaryScope = { readonly admittedRevision: string } & (
+  { readonly producer: SummaryProducer; readonly registry?: SummaryRegistry } |
+  { readonly registry: SummaryRegistry; readonly producer?: SummaryProducer }
+);
+
+/** Capture supplies the authenticated producer and revision. A registry can check membership independently. */
+export function verifyPrivateSummaryShape(bytes: Uint8Array, scope?: SummaryScope) {
+  const registry = scope?.registry;
   const bundle = summaryBundle.parse(parsePrivateControl(bytes, PRIVATE_PROVENANCE_LIMITS.input, 4));
   const categories = new Set<z.infer<typeof controlCategory>>();
   for (const evidence of bundle.evidence) {
     const inner = Buffer.from(evidence.text);
     try {
       const summary = summarySchemas[evidence.category].parse(parsePrivateControl(inner, PRIVATE_PROVENANCE_LIMITS.text, 4));
-      if (capture && "revision" in summary) requireControl(summary.revision === capture.admittedRevision);
-      if (capture && "reviewerId" in summary) requireControl(summary.reviewerId === capture.producer.reviewerId);
+      if ("revision" in summary) {
+        if (scope) requireControl(summary.revision === scope.admittedRevision);
+        if (registry) requireControl(registry.checkIds.includes(summary.checkId));
+      } else {
+        if (registry) requireControl(registry.issueRefs.includes(summary.issue));
+        if ("reviewerId" in summary) {
+          if (registry) requireControl(registry.reviewerIds.includes(summary.reviewerId));
+          if (scope?.producer) requireControl(scope.producer.reviewerId === summary.reviewerId);
+        }
+      }
     } finally { inner.fill(0); }
     categories.add(evidence.category);
   }

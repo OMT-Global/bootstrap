@@ -2,9 +2,12 @@ import { generateKeyPairSync, type KeyObject, type X509Certificate } from "node:
 import { Socket } from "node:net";
 import { Readable } from "node:stream";
 import { TLSSocket } from "node:tls";
-import { KMSClient } from "@aws-sdk/client-kms";
+import { GenerateDataKeyCommand, KMSClient } from "@aws-sdk/client-kms";
 import { S3Client } from "@aws-sdk/client-s3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { decryptPrivateEnvelope, privateProvenanceKeyContext, RETENTION_MS } from "../src/private-provenance-codec.js";
+import { nativeCaptureEnvelopeBinding } from "../src/private-provenance-native-receipt.js";
+import { retainedCaptureFixture } from "./helpers/private-provenance-retained-capture-fixture.js";
 import { controlHash, controlWire } from "../src/private-provenance-control.js";
 import {
   createPrivateNativeCaptureAdmissionIngress, createPrivateNativeCaptureIngress, createPrivateNativeCaptureIngressFromDelivery,
@@ -42,7 +45,10 @@ function fakeSocket(key: KeyObject, protocol: ReturnType<TLSSocket["getProtocol"
   return socket;
 }
 
-async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker"; signal?: AbortSignal; rootExpiry?: string }) {
+const summaryCategories = ["decision-summary", "review-summary", "validation-summary"] as const;
+
+async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker"; signal?: AbortSignal; rootExpiry?: string;
+  categoryPolicyId?: string; reviewerOwner?: "producer" | "other" }) {
   const endpointKey = generateKeyPairSync("ed25519").publicKey;
   const targetPolicy = {
     ref: "refs/tags/v1.0.0", commit: "2".repeat(40), sha256: "3".repeat(64), canonicalization: "legacy" as const
@@ -65,6 +71,18 @@ async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker";
     return value;
   }, (f) => {
     if (options?.rootExpiry) f.bootstrap.rootKeys = f.bootstrap.rootKeys.map((root) => ({ ...root, notAfter: options.rootExpiry! }));
+    if (options?.categoryPolicyId) {
+      f.binding.policy.categoryPolicyId = options.categoryPolicyId;
+      f.binding.principals.find((p: { id: string }) => p.id === "producer").categoryIds = [...summaryCategories];
+    }
+    if (options?.reviewerOwner) {
+      const producer = f.binding.principals.find((entry: { id: string }) => entry.id === "producer");
+      const other = { ...producer, id: "fixture-other-producer",
+        signingKeyFingerprint: f.key("producer-submission"), transportKeyFingerprint: f.key("producer-transport") };
+      f.binding.principals.push(other);
+      const reviewer = options.reviewerOwner === "producer" ? producer : other;
+      reviewer.reviewerId = "fixture-review";
+    }
     const controller = f.binding.workloads.find((worker: { purpose: string }) => worker.purpose === "controller");
     controller.runnerClass = "self-hosted";
     controllerWorkflow = controller.workflowRef;
@@ -109,7 +127,7 @@ async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker";
     repositoryId: "123", subject, baseSha: "9".repeat(40), branch, controllerCommit: "1".repeat(40),
     controllerProjectionDigest: "1".repeat(64), targetPolicy, nativeCompletionSha256: "2".repeat(64),
     controllerRun: { id: "101", attempt: 2, workflowSha: controller.workflowSha }, runId, issuedAt: at(0), expiresAt: at(120),
-    admissionId: "admission-1", recipientCaptureId: capture.id, producerId: "producer", categoryPolicyId: "summary-v1",
+    admissionId: "admission-1", recipientCaptureId: capture.id, producerId: "producer", categoryPolicyId: binding.policy.categoryPolicyId,
     generator: { commit: "1".repeat(40), sourceSha256: "1".repeat(64) }, governingIssue: { repositoryId: "123", number: 161 },
     nativeReview: { ...reviewer, helperSha256: "c".repeat(64), model: "gpt-6.1-sol", profile: "fleet-native-sol-high-v1",
       reportSha256: "d".repeat(64), statusSha256: "e".repeat(64), execution: "distinct", githubApproval: "not-issued" },
@@ -128,8 +146,9 @@ async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker";
     h.peerToken(requested, role ?? "controller", claims);
   type ProducerChallenge = ReturnType<ReturnType<typeof createPrivateNativeCaptureIngressFromDelivery>["challenge"]>;
   const producerRequest = (challenge: ProducerChallenge, key = producer.transportKeyFingerprint!,
-    { admissionId = admission.admissionId, requestId = "submission-1", passed = 1, revisions = [subject.commitSha] } = {}) => {
-    const evidence = controlWire({ schemaVersion: 1, evidence: revisions.map((revision) => ({
+    { admissionId = admission.admissionId, requestId = "submission-1", passed = 1, revisions = [subject.commitSha] } = {},
+    suppliedEvidence?: Buffer) => {
+    const evidence = suppliedEvidence ?? controlWire({ schemaVersion: 1, evidence: revisions.map((revision) => ({
       category: "validation-summary", text: controlWire({ checkId: "fixture-check", result: "pass", passed, failed: 0, revision }).toString("utf8")
     })) });
     const submission = h.f.signed({ ...fields("bootstrap-private-submission"), admissionId, configEpoch: 4,
@@ -148,8 +167,8 @@ async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker";
     controller, prSigner, body, producerRequest, assertConfigOnly, setFault };
 }
 
-async function hostedProducerIntake() {
-  const s = await setup();
+async function hostedProducerIntake(options?: Parameters<typeof setup>[0], evidence?: Buffer) {
+  const s = await setup(options);
   const receiver = s.factory();
   const controller = s.socket();
   const delivery = await receiver.receive(controller, await s.token(audience), s.proof(receiver.challenge(controller)), s.body);
@@ -159,10 +178,67 @@ async function hostedProducerIntake() {
   const producer = s.socket();
   const request = new AbortController();
   const challenge = ingress.challenge(producer, controlWire({ producerId: "producer", requestId: "submission-1" }));
-  const intake = await ingress.admit(producer, s.producerRequest(challenge), request.signal);
+  const intake = await ingress.admit(producer, s.producerRequest(challenge, undefined, undefined, evidence), request.signal);
   s.assertConfigOnly();
   return { s, ingress, producer, intake, request };
 }
+
+function installReplayMarkerStore(fixture: Awaited<ReturnType<typeof setup>>, replayFault?: Hook) {
+  const { accountId, buckets, keys } = fixture.h.installed.binding.aws;
+  const stored = new Map<string, { version: string; bytes: Buffer }>();
+  fixture.setFault(async (phase, value, command) => {
+    const override = await replayFault?.(phase, value, command);
+    if (override !== undefined) return override;
+    if (phase !== "put" && phase !== "get") return;
+    const { Bucket, Key, Body, IfNoneMatch, VersionId, ExpectedBucketOwner } = command.input;
+    expect(Bucket).toBe(buckets.state);
+    expect(ExpectedBucketOwner).toBe(accountId);
+    if (phase === "put") {
+      expect(IfNoneMatch).toBe("*");
+      expect(stored.has(Key)).toBe(false);
+      expect(command.input.ServerSideEncryption).toBe("aws:kms");
+      expect(command.input.SSEKMSKeyId).toBe(keys.serviceArn);
+      const bytes = Buffer.from(Body);
+      const version = "joined-marker-" + (stored.size + 1);
+      stored.set(Key, { version, bytes });
+      return { ...fixture.h.common(bytes), VersionId: version };
+    }
+    const marker = stored.get(Key);
+    if (!marker) throw new Error("Requested fabricated marker is missing");
+    expect(VersionId).toBe(marker.version);
+    return { ...fixture.h.common(marker.bytes), VersionId: marker.version,
+      ContentType: "application/json", ContentLength: marker.bytes.length, Body: Readable.from([marker.bytes]) };
+  });
+  return stored;
+}
+
+const categoryIssue = "fixture/control#161";
+const categoryGrant = { repositoryId: "123", producerId: "producer", categoryIds: [...summaryCategories],
+  issueRefs: [categoryIssue], reviewerIds: ["fixture-review"], checkIds: ["fixture-check"] };
+const enrolledCategoryPolicy = (grant = categoryGrant) =>
+  controlWire({ ...fields("bootstrap-private-capture-category-policy"), grants: [grant] });
+const summaryEntry = (category: typeof summaryCategories[number], value: object) =>
+  ({ category, text: controlWire(value).toString("utf8") });
+const categoryDecision = summaryEntry("decision-summary", { issue: categoryIssue,
+  decision: "Use the tested target.", alternatives: [], reason: "Both fabricated checks passed." });
+const categoryValidation = summaryEntry("validation-summary", {
+  checkId: "fixture-check", result: "pass", passed: 2, failed: 0, revision: "8".repeat(40)
+});
+const submittedSummaries = (...entries: ReturnType<typeof summaryEntry>[]) => controlWire({ schemaVersion: 1, evidence: entries });
+
+async function reservedCategoryIntake({ policyBytes = enrolledCategoryPolicy(), policyId = "sha256-" + controlHash(policyBytes),
+  evidence = submittedSummaries(categoryValidation, categoryDecision), replayFault, reviewerOwner }: {
+    policyBytes?: Buffer; policyId?: string; evidence?: Buffer; replayFault?: Hook; reviewerOwner?: "producer" | "other";
+  } = {}) {
+  const options = { categoryPolicyId: policyId, ...(reviewerOwner && { reviewerOwner }) };
+  const { s, producer: producerSocket, ingress, intake, request } = await hostedProducerIntake(options, evidence);
+  installReplayMarkerStore(s, replayFault);
+  const reservation = await ingress.reserveReplay(producerSocket, intake);
+  return { s, producerSocket, ingress, intake, reservation, policyBytes, evidence, request };
+}
+
+const providerCalls = (s: Awaited<ReturnType<typeof setup>>) =>
+  [s.h.fetchCalls.length, s.h.stsCalls.length, s.h.s3Calls.length, vi.mocked(KMSClient.prototype.send).mock.calls.length];
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -793,6 +869,8 @@ describe("fixed native capture admission delivery", () => {
     const intake = await ingress.admit(producer, s.producerRequest(challenge));
     expect(() => ingress.readReplayIntent(producer, intake)).toThrow(PrivateIdentityError);
     expect("reserveReplay" in ingress).toBe(false);
+    expect("checkCategoryPolicy" in ingress).toBe(false);
+    expect("storeReservedEvidence" in ingress).toBe(false);
     ingress.discard(producer, intake);
     s.assertConfigOnly();
   });
@@ -998,7 +1076,7 @@ it("reserves both replay markers only after an acknowledged controller handoff a
   const controllerSocket = fixture.socket();
   const onDelivery = vi.fn((_handle: import("../src/private-provenance-identity.js").PrivateNativeCaptureDelivery) => undefined);
   const listener = createPrivateNativeCaptureAdmissionRequestListener(fixture.identity, onDelivery);
-  const { accountId, buckets, keys } = fixture.h.installed.binding.aws;
+  const { buckets } = fixture.h.installed.binding.aws;
   const stateCalls = () => fixture.h.s3Calls.filter(({ input }) => input.Bucket === buckets.state);
   const challenge = await dispatch(listener, controllerSocket, { url: NATIVE_CAPTURE_ADMISSION_CHALLENGE_ROUTE }).reply;
   expect(challenge.status).toBe(200);
@@ -1030,28 +1108,7 @@ it("reserves both replay markers only after an acknowledged controller handoff a
   const intake = await producerIngress.admit(producerSocket, signed);
   expect(stateCalls()).toEqual([]);
 
-  const stored = new Map<string, { version: string; bytes: Buffer }>();
-  fixture.setFault((phase, _value, command) => {
-    if (phase !== "put" && phase !== "get") return;
-    const { Bucket, Key, Body, IfNoneMatch, VersionId, ExpectedBucketOwner } = command.input;
-    expect(Bucket).toBe(buckets.state);
-    expect(ExpectedBucketOwner).toBe(accountId);
-    if (phase === "put") {
-      expect(IfNoneMatch).toBe("*");
-      expect(stored.has(Key)).toBe(false);
-      expect(command.input.ServerSideEncryption).toBe("aws:kms");
-      expect(command.input.SSEKMSKeyId).toBe(keys.serviceArn);
-      const bytes = Buffer.from(Body);
-      const version = "joined-marker-" + (stored.size + 1);
-      stored.set(Key, { version, bytes });
-      return { ...fixture.h.common(bytes), VersionId: version };
-    }
-    const marker = stored.get(Key);
-    if (!marker) throw new Error("Requested fabricated marker is missing");
-    expect(VersionId).toBe(marker.version);
-    return { ...fixture.h.common(marker.bytes), VersionId: marker.version,
-      ContentType: "application/json", ContentLength: marker.bytes.length, Body: Readable.from([marker.bytes]) };
-  });
+  const stored = installReplayMarkerStore(fixture);
 
   const reservation = await producerIngress.reserveReplay(producerSocket, intake);
   expect(Object.isFrozen(reservation)).toBe(true);
@@ -1071,4 +1128,323 @@ it("reserves both replay markers only after an acknowledged controller handoff a
     admissionSha256: controlHash(fixture.admissionBytes), submissionSha256: controlHash(signed.submission) });
   await expect(producerIngress.reserveReplay(producerSocket, intake)).rejects.toBeInstanceOf(PrivateIdentityError);
   expect(stateCalls()).toHaveLength(4);
+});
+
+describe("hosted category policy", () => {
+  it("checks the original signed decision and validation after replay reservation without exposing either summary", async () => {
+    const f = await reservedCategoryIntake();
+    const evidenceSha256 = controlHash(f.evidence);
+    f.evidence.fill(0);
+    const baseline = providerCalls(f.s);
+    const result = f.ingress.checkCategoryPolicy(f.producerSocket, f.intake, f.reservation, f.policyBytes);
+    expect(result).toEqual({ categoryPolicySha256: controlHash(f.policyBytes), evidenceSha256,
+      categories: ["decision-summary", "validation-summary"] });
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(Object.isFrozen(result.categories)).toBe(true);
+    expect(providerCalls(f.s)).toEqual(baseline);
+  });
+
+  it.each([
+    ["malformed pinned registry", { policyBytes: controlWire({ grants: [categoryGrant] }) }],
+    ["substituted registry", { policyId: "sha256-" + controlHash(enrolledCategoryPolicy({ ...categoryGrant, checkIds: [] })) }],
+    ["unpinned registry", { policyId: "summary-v1" }],
+    ["other repository", { policyBytes: enrolledCategoryPolicy({ ...categoryGrant, repositoryId: "124" }) }],
+    ["other producer", { policyBytes: enrolledCategoryPolicy({ ...categoryGrant, producerId: "producer-other" }) }],
+    ["unlisted issue", { policyBytes: enrolledCategoryPolicy({ ...categoryGrant, issueRefs: ["fixture/control#162"] }) }],
+    ["unlisted check", { policyBytes: enrolledCategoryPolicy({ ...categoryGrant, checkIds: ["fixture-other"] }) }],
+    ["reviewer outside the pinned policy", {
+      reviewerOwner: "producer", policyBytes: enrolledCategoryPolicy({ ...categoryGrant, reviewerIds: ["fixture-other-review"] }),
+      evidence: submittedSummaries(categoryDecision, summaryEntry("review-summary", {
+        issue: categoryIssue, reviewerId: "fixture-review", result: "approved", findings: []
+      }))
+    }]
+  ] as const)("refuses %s even with a genuine replay reservation", async (_label, options) => {
+    const f = await reservedCategoryIntake(options);
+    const baseline = providerCalls(f.s);
+    expect(() => f.ingress.checkCategoryPolicy(f.producerSocket, f.intake, f.reservation, f.policyBytes)).toThrow(PrivateIdentityError);
+    expect(providerCalls(f.s)).toEqual(baseline);
+  });
+
+  it("refuses a missing reservation before any replay write", async () => {
+    const policy = enrolledCategoryPolicy();
+    const f = await hostedProducerIntake({ categoryPolicyId: "sha256-" + controlHash(policy) },
+      submittedSummaries(categoryValidation, categoryDecision));
+    const baseline = providerCalls(f.s);
+    expect(() => Reflect.apply(f.ingress.checkCategoryPolicy, f.ingress,
+      [f.producer, f.intake, undefined, policy])).toThrow(PrivateIdentityError);
+    expect(providerCalls(f.s)).toEqual(baseline);
+    f.s.assertConfigOnly();
+  });
+
+  it("requires the original socket, intake and reservation even when another admission has reserved the same summaries", async () => {
+    const first = await reservedCategoryIntake();
+    const other = await reservedCategoryIntake();
+    const baseline = providerCalls(first.s);
+    const check = first.ingress.checkCategoryPolicy;
+    expect(() => check(first.s.socket(), first.intake, first.reservation, first.policyBytes)).toThrow(PrivateIdentityError);
+    expect(() => check(first.producerSocket, { ...first.intake }, first.reservation, first.policyBytes)).toThrow(PrivateIdentityError);
+    expect(() => check(first.producerSocket, first.intake, { ...first.reservation }, first.policyBytes)).toThrow(PrivateIdentityError);
+    expect(() => check(first.producerSocket, other.intake, first.reservation, first.policyBytes)).toThrow(PrivateIdentityError);
+    expect(() => check(first.producerSocket, first.intake, other.reservation, first.policyBytes)).toThrow(PrivateIdentityError);
+    expect(providerCalls(first.s)).toEqual(baseline);
+  });
+
+  it.each(["cancel", "discard"] as const)("rejects the original reservation after %s", async (action) => {
+    const f = await reservedCategoryIntake();
+    const baseline = providerCalls(f.s);
+    if (action === "cancel") f.request.abort();
+    else f.ingress.discard(f.producerSocket, f.intake);
+    expect(() => f.ingress.checkCategoryPolicy(f.producerSocket, f.intake, f.reservation, f.policyBytes)).toThrow(PrivateIdentityError);
+    expect(providerCalls(f.s)).toEqual(baseline);
+  });
+});
+
+function fabricatedCaptureDataKey(f: Awaited<ReturnType<typeof reservedCategoryIntake>>, onReply?: () => void) {
+  const { accountId, keys, roles } = f.s.h.installed.binding.aws;
+  const key = Buffer.alloc(32, 0xab);
+  const response = { $metadata: { httpStatusCode: 200, attempts: 1 }, KeyId: keys.clientArn,
+    Plaintext: Buffer.from(key), CiphertextBlob: Buffer.alloc(48, 0xcd) };
+  const base = nativeCaptureEnvelopeBinding(f.s.admission);
+  const context = privateProvenanceKeyContext(base);
+  const kms = vi.mocked(KMSClient.prototype.send).mockImplementation(async function (this: KMSClient, command) {
+    expect(command).toBeInstanceOf(GenerateDataKeyCommand);
+    expect(command.input).toEqual({ KeyId: keys.clientArn, KeySpec: "AES_256", EncryptionContext: context });
+    expect(await this.config.maxAttempts()).toBe(1);
+    const session = f.s.h.stsCalls.at(-1)!.input;
+    expect(session.RoleArn).toBe(roles.find((role) => role.purpose === "capture")!.arn);
+    expect(JSON.parse(session.Policy).Statement).toEqual([{ Effect: "Allow", Action: "kms:GenerateDataKey", Resource: keys.clientArn,
+      Condition: { StringEquals: { "kms:CallerAccount": accountId,
+        ...Object.fromEntries(Object.entries(context).map(([name, value]) => ["kms:EncryptionContext:" + name, value])) },
+        "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": Object.keys(context) } } }]);
+    onReply?.();
+    return response;
+  });
+  return { key, response, kms, base };
+}
+
+describe("hosted retained evidence storage", () => {
+  it("seals the original signed summaries, uploads once, and independently verifies their exact stored version", async () => {
+    const f = await reservedCategoryIntake();
+    const retained = retainedCaptureFixture("confirmed");
+    f.s.setFault(retained.captureHook);
+    const original = Buffer.from(f.evidence);
+    f.evidence.fill(0);
+    const { key, response, kms, base } = fabricatedCaptureDataKey(f);
+    try {
+      const store = () => f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes);
+      const upload = await store();
+      expect(retained.writes).toBe(1);
+      expect(kms).toHaveBeenCalledTimes(1);
+      expect(response.Plaintext).toEqual(Buffer.alloc(32));
+      expect(response.CiphertextBlob).toEqual(Buffer.alloc(48));
+
+      const sealed = retained.copyStoredCiphertext();
+      const put = f.s.h.payloadCalls()[0]!.input;
+      expect(put.Body).toEqual(Buffer.alloc(sealed.length));
+      const writePolicy = JSON.parse(f.s.h.stsCalls.at(-1)!.input.Policy);
+      expect(writePolicy.Statement.map((entry: { Action: string }) => entry.Action).sort())
+        .toEqual(["kms:GenerateDataKey", "s3:PutObject", "s3:PutObjectRetention"]);
+      expect(upload).toEqual({ storage: { region: f.s.h.installed.binding.aws.region, bucket: put.Bucket,
+        key: put.Key, versionId: f.s.h.storage.versionId }, capturedAt: now.toISOString(),
+        ciphertextEnvelopeSha256: controlHash(sealed), contentLength: sealed.length });
+      expect(Object.isFrozen(upload)).toBe(true);
+      expect(Object.isFrozen(upload.storage)).toBe(true);
+      const plaintext = decryptPrivateEnvelope(sealed, { base, kmsKeyArn: f.s.h.installed.binding.aws.keys.clientArn,
+        ciphertextEnvelopeSha256: upload.ciphertextEnvelopeSha256 }, key);
+      try { expect(plaintext).toEqual(original); }
+      finally { plaintext.fill(0); }
+      await expect(store()).rejects.toThrow(PrivateIdentityError);
+      expect(retained.writes).toBe(1);
+      expect(kms).toHaveBeenCalledTimes(1);
+
+      const checked = await retained.verify(f.s.h, { admission: f.s.admissionBytes, signedPublicEnvelope: f.s.envelope }, upload);
+      expect(checked).toMatchObject({ ...upload, retention: { mode: "GOVERNANCE",
+        policyId: f.s.h.installed.binding.policy.retentionPolicyId, retainUntil: new Date(now.getTime() + RETENTION_MS).toISOString() } });
+      expect(retained.verifierReads).toBe(2);
+    } finally { key.fill(0); original.fill(0); }
+  });
+
+  it("consumes the reservation after a stored object loses its acknowledgement", async () => {
+    const f = await reservedCategoryIntake();
+    const retained = retainedCaptureFixture("uncertain");
+    f.s.setFault(retained.captureHook);
+    const { key, kms } = fabricatedCaptureDataKey(f);
+    try {
+      const store = () => f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes);
+      await expect(store()).rejects.toEqual(new PrivateIdentityError());
+      const stored = retained.copyStoredCiphertext();
+      expect(stored.length).toBeGreaterThan(0);
+      expect(f.s.h.payloadCalls()[0]!.input.Body).toEqual(Buffer.alloc(stored.length));
+      await expect(store()).rejects.toEqual(new PrivateIdentityError());
+      expect(kms).toHaveBeenCalledTimes(1);
+      expect(retained.writes).toBe(1);
+      expect(retained.verifierReads).toBe(0);
+    } finally { key.fill(0); }
+  });
+
+  it.each(["substituted registry", "review outside pinned registry", "copied reservation", "other socket", "aborted operation"] as const)(
+    "refuses %s before a data key or payload write", async (reason) => {
+      const evidence = reason === "review outside pinned registry" ? submittedSummaries(categoryDecision, summaryEntry("review-summary", {
+        issue: categoryIssue, reviewerId: "fixture-review", result: "approved", findings: []
+      })) : undefined;
+      const f = await reservedCategoryIntake(evidence ? { reviewerOwner: "producer", evidence,
+        policyBytes: enrolledCategoryPolicy({ ...categoryGrant, reviewerIds: ["fixture-other-review"] }) } : {});
+      const policy = reason === "substituted registry" ? enrolledCategoryPolicy({ ...categoryGrant, checkIds: [] }) : f.policyBytes;
+      const reservation = reason === "copied reservation" ? { ...f.reservation } : f.reservation;
+      const socket = reason === "other socket" ? f.s.socket() : f.producerSocket;
+      const signal = reason === "aborted operation" ? AbortSignal.abort() : undefined;
+      await expect(f.ingress.storeReservedEvidence(socket, f.intake, reservation, policy, signal)).rejects.toEqual(new PrivateIdentityError());
+      expect(KMSClient.prototype.send).not.toHaveBeenCalled();
+      expect(f.s.h.payloadCalls()).toEqual([]);
+    });
+
+  it("holds a single storage attempt while a concurrent call uses the same reservation", async () => {
+    const f = await reservedCategoryIntake();
+    const retained = retainedCaptureFixture("confirmed");
+    f.s.setFault(retained.captureHook);
+    const { key, kms } = fabricatedCaptureDataKey(f);
+    try {
+      const store = () => f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes);
+      const [first, duplicate] = await Promise.allSettled([store(), store()]);
+      expect(first.status).toBe("fulfilled");
+      expect(duplicate).toEqual({ status: "rejected", reason: new PrivateIdentityError() });
+      expect(kms).toHaveBeenCalledTimes(1);
+      expect(retained.writes).toBe(1);
+    } finally { key.fill(0); }
+  });
+
+  it("wipes both KMS buffers immediately on cancellation during the post-key configuration read", async () => {
+    const f = await reservedCategoryIntake();
+    const operation = new AbortController();
+    let enterRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => { enterRead = resolve; });
+    let releaseRead!: () => void;
+    const readBlocked = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const { key, response, kms } = fabricatedCaptureDataKey(f, () => {
+      f.s.setFault((phase) => {
+        if (phase === "config") { enterRead(); return readBlocked; }
+      });
+    });
+    const store = (signal?: AbortSignal) => f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes, signal);
+    const outcome = store(operation.signal).then(() => "stored", (error: unknown) => error);
+    try {
+      await Promise.race([readStarted, outcome.then(() => { throw new Error("Capture ended before configuration read"); })]);
+      expect(response.Plaintext).toEqual(key);
+      expect(response.CiphertextBlob).toEqual(Buffer.alloc(48, 0xcd));
+      operation.abort();
+      expect(response.Plaintext).toEqual(Buffer.alloc(32));
+      expect(response.CiphertextBlob).toEqual(Buffer.alloc(48));
+    } finally {
+      releaseRead();
+      key.fill(0);
+    }
+    expect(await outcome).toEqual(new PrivateIdentityError());
+    await expect(store()).rejects.toEqual(new PrivateIdentityError());
+    expect(kms).toHaveBeenCalledTimes(1);
+    expect(f.s.h.payloadCalls()).toHaveLength(0);
+  });
+
+  it.each(["cancellation", "unavailable deployment verification"] as const)(
+    "scrubs a key on %s after KMS responds and never uploads or retries", async (failure) => {
+      const f = await reservedCategoryIntake();
+      const operation = new AbortController();
+      const { key, response, kms } = fabricatedCaptureDataKey(f, () => {
+        if (failure === "cancellation") operation.abort();
+        else f.s.setFault((phase) => {
+          if (phase === "config") throw new Error("Fabricated verification outage");
+        });
+      });
+      try {
+        await expect(f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes, operation.signal))
+          .rejects.toEqual(new PrivateIdentityError());
+        expect(response.Plaintext).toEqual(Buffer.alloc(32));
+        expect(response.CiphertextBlob).toEqual(Buffer.alloc(48));
+        await expect(f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes)).rejects.toThrow(PrivateIdentityError);
+        expect(kms).toHaveBeenCalledTimes(1);
+        expect(f.s.h.payloadCalls()).toEqual([]);
+      } finally { key.fill(0); }
+    });
+});
+
+describe("direct signed review summaries", () => {
+  const review = (reviewerId = "fixture-review", findings: string[] = []) => submittedSummaries(
+    summaryEntry("review-summary", { issue: categoryIssue, reviewerId, result: "approved", findings }));
+  async function directReviewChannel(reviewerOwner?: "producer" | "other") {
+    const s = await setup({ categoryPolicyId: "sha256-" + controlHash(enrolledCategoryPolicy()), ...(reviewerOwner && { reviewerOwner }) });
+    const receiver = s.factory();
+    const controller = s.socket();
+    const delivery = await receiver.receive(controller, await s.token(audience), s.proof(receiver.challenge(controller)), s.body);
+    await receiver.acknowledge(controller, delivery);
+    const ingress = createPrivateNativeCaptureIngressFromDelivery(s.identity, delivery);
+    const socket = s.socket();
+    const challenge = ingress.challenge(socket, controlWire({ producerId: "producer", requestId: "submission-1" }));
+    return { s, ingress, socket, challenge };
+  }
+  function expectNoPrivateWrites(s: Awaited<ReturnType<typeof setup>>) {
+    expect(s.h.s3Calls.filter(({ kind }) => kind === "PutObjectCommand")).toHaveLength(0);
+    expect(KMSClient.prototype.send).not.toHaveBeenCalled();
+    expect(s.h.payloadCalls()).toHaveLength(0);
+  }
+
+  it("retains the exact signed review once and verifies the independently observed ciphertext", async () => {
+    const evidence = review();
+    const f = await reservedCategoryIntake({ reviewerOwner: "producer", evidence });
+    expect(f.ingress.checkCategoryPolicy(f.producerSocket, f.intake, f.reservation, f.policyBytes).categories)
+      .toEqual(["review-summary"]);
+    const baseline = providerCalls(f.s);
+    await expect(f.ingress.reserveReplay(f.producerSocket, f.intake)).rejects.toThrow(PrivateIdentityError);
+    expect(providerCalls(f.s)).toEqual(baseline);
+    const retained = retainedCaptureFixture("confirmed");
+    f.s.setFault(retained.captureHook);
+    const { key, kms, base } = fabricatedCaptureDataKey(f);
+    try {
+      const upload = await f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, f.policyBytes);
+      const checked = await retained.verify(f.s.h, { admission: f.s.admissionBytes, signedPublicEnvelope: f.s.envelope }, upload);
+      expect(checked.storage).toEqual(upload.storage);
+      expect(checked.ciphertextEnvelopeSha256).toBe(upload.ciphertextEnvelopeSha256);
+      expect([kms.mock.calls.length, retained.writes, retained.verifierReads]).toEqual([1, 1, 2]);
+      const plaintext = decryptPrivateEnvelope(retained.copyStoredCiphertext(), { base, kmsKeyArn: f.s.h.installed.binding.aws.keys.clientArn,
+        ciphertextEnvelopeSha256: checked.ciphertextEnvelopeSha256 }, key);
+      try { expect(plaintext).toEqual(evidence); }
+      finally { plaintext.fill(0); }
+    } finally { key.fill(0); }
+  });
+
+  it.each(["unregistered", "another producer", "different reviewer ID"] as const)(
+    "rejects the review at intake for %s before either replay marker", async (variation) => {
+      const owner = variation === "unregistered" ? undefined : variation === "another producer" ? "other" : "producer";
+      const { s, ingress, socket, challenge } = await directReviewChannel(owner);
+      const evidence = review(variation === "different reviewer ID" ? "fixture-other-review" : "fixture-review");
+      await expect(ingress.admit(socket, s.producerRequest(challenge, undefined, undefined, evidence))).rejects.toThrow(PrivateIdentityError);
+      expectNoPrivateWrites(s);
+    });
+
+  it("rejects a genuine signer outside the pinned reviewer registry after replay reservation", async () => {
+    const policyBytes = enrolledCategoryPolicy({ ...categoryGrant, reviewerIds: ["fixture-other-review"] });
+    const f = await reservedCategoryIntake({ reviewerOwner: "producer", policyBytes, evidence: review() });
+    expect(f.s.h.s3Calls.filter(({ kind, input }) => kind === "PutObjectCommand" && input.Bucket === f.s.h.installed.binding.aws.buckets.state))
+      .toHaveLength(2);
+    await expect(f.ingress.storeReservedEvidence(f.producerSocket, f.intake, f.reservation, policyBytes)).rejects.toThrow(PrivateIdentityError);
+    expect(KMSClient.prototype.send).not.toHaveBeenCalled();
+    expect(f.s.h.payloadCalls()).toHaveLength(0);
+  });
+
+  it.each(["other signing key", "other transport key", "amended findings", "wrong subject", "wrong run"] as const)(
+    "rejects %s before reserving, generating a key or writing a payload", async (variation) => {
+      const { s, ingress, socket, challenge } = await directReviewChannel("producer");
+      const evidence = review();
+      const principals = s.h.installed.binding.principals;
+      const producer = principals.find(({ id }) => id === "producer")!;
+      const other = principals.find(({ id }) => id === "fixture-other-producer")!;
+      const subject = variation === "wrong subject" ? { ...s.admission.subject, commitSha: s.admission.baseSha } : s.admission.subject;
+      const runId = variation === "wrong run" ? "gh-999-2" : s.admission.runId;
+      const submission = s.h.f.signed({ ...fields("bootstrap-private-submission"), admissionId: s.admission.admissionId,
+        configEpoch: s.admission.configEpoch, subject, runId, evidenceSha256: controlHash(evidence), requestId: "submission-1",
+        issuedAt: at(0), expiresAt: at(45) }, (variation === "other signing key" ? other : producer).signingKeyFingerprint);
+      const proof = s.h.f.signed({ domain: "bootstrap-request-proof", version: 1, ...challenge, requestSha256: controlHash(submission) },
+        (variation === "other transport key" ? other : producer).transportKeyFingerprint!);
+      const submitted = variation === "amended findings" ? review("fixture-review", ["Changed after signing."]) : evidence;
+      await expect(ingress.admit(socket, { submission, proof, evidence: submitted })).rejects.toThrow(PrivateIdentityError);
+      expectNoPrivateWrites(s);
+    });
 });

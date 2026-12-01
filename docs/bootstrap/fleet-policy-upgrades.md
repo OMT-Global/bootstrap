@@ -27,6 +27,18 @@ bootstrap upgrade-public-repository --request ./upgrade-request.json
 bootstrap upgrade-public-repository --request ./upgrade-request.json --json
 ```
 
+On an enrolled Linux installation, the owner can use the packaged
+`bootstrap-fleet-read` command in the protected service context. It accepts the
+same `upgrade-public-repository` and `observe-fleet-pilot-ci` arguments shown here.
+The installation verifies a pinned controller image and a signed, time-limited
+read enrollment. A separate broker holds the read App signer. The controller
+receives a local connection for this invocation. The service releases the report
+after both processes confirm cleanup.
+
+The source ships with its installation profile unset. In that state
+`bootstrap-fleet-read` exits with status 2. Ordinary `bootstrap` commands
+continue to use anonymous reads.
+
 ```json
 {
   "repository": "example/widget",

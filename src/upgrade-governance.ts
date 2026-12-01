@@ -2,6 +2,7 @@ import { activeUpgradeDecisions, observeUpgradeDecisions, readOwnedDecisionObser
 import { parseDocument } from "yaml";
 import { normalizeManifest } from "./manifest.js";
 import { resolveFlowPolicy } from "./policy.js";
+import type { PolicyException } from "./types.js";
 import { discoverPublicManifests, type PublicManifestDiscovery } from "./upgrade-discovery.js";
 import { observeManagedCi, readOwnedCiObservation } from "./upgrade-pilot-ci.js";
 import { observePublicPolicies, POLICY_PUBLISHER, readOwnedPolicyObservation, type PolicyObservation } from "./upgrade-policy.js";
@@ -27,6 +28,17 @@ const equal = (left: unknown, right: unknown) => runtimeDigest(left) === runtime
 const cohortIdentity = (members: Cohort["members"]) => members.map(({ repositoryId, repository, repoClass }) => ({ repositoryId, repository, repoClass })).sort((a, b) => a.repositoryId - b.repositoryId);
 const representative = (cohort: Cohort, repoClass: string) => [...cohort.members].filter((item) => item.repoClass === repoClass)
   .sort((a, b) => a.repository < b.repository ? -1 : a.repository > b.repository ? 1 : 0)[0]!;
+
+function demandCurrentExceptionExpiry(expiresAt: string | undefined, today: string): void {
+  const expiry = expiresAt ? Date.parse(`${expiresAt}T00:00:00Z`) : NaN;
+  demand(expiresAt !== undefined && Number.isFinite(expiry) && new Date(expiry).toISOString().slice(0, 10) === expiresAt && expiresAt >= today,
+    "exception-expired");
+}
+
+function demandUnexpiredExceptions(exceptions: readonly PolicyException[]): void {
+  const today = new Date().toISOString().slice(0, 10);
+  for (const exception of exceptions) if (!exception.permanent) demandCurrentExceptionExpiry(exception.expiresAt, today);
+}
 
 async function mergedOutcome(policy: PolicyObservation, outcome: Outcome, original: Cohort["members"][number], target: Cohort["target"], signal: AbortSignal, account: Account, historical = false): Promise<string> {
   const owned = readOwnedPolicyObservation(policy); const repo = owned.repository;
@@ -217,14 +229,14 @@ export async function observeUpgradeGovernance(runtimePolicy: RuntimePolicy, inp
     currentPolicy: member.sourceVersion, targetPolicy: cohort.target.version, pilotOutcome: passed.has(member.repositoryId) ? "passed" : "pending" })));
   const plan = plans.find((entry) => entry.repo === request.repository)!; demand(plan.status !== "blocked", "representative-pilot-pending");
   const applicable = active.filter((entry) => "cohort" in entry.value && entry.value.cohort === selected.commentId && entry.value.repositoryId === request.repositoryId && entry.value.targetDigest === cohort.target.digest);
+  const observedToday = new Date().toISOString().slice(0, 10);
   for (const exception of owned.manifest.exceptions) {
     const matching = applicable.filter((entry) => entry.value.kind === "exception" && entry.value.exceptionDigest === runtimeDigest(exception));
     demand(matching.length === 1 && matching[0]!.value.kind === "exception" && matching[0]!.value.expiresAt === exception.expiresAt, "exception-decision-required");
     if (exception.permanent) {
       const adrs = applicable.filter((entry) => entry.value.kind === "accepted-adr" && entry.value.baseCommit === owned.repository.head && entry.value.adr.path === exception.adr);
       demand(adrs.length === 1, "permanent-exception-adr-required"); await acceptedAdr(adrs[0]!, runtimePolicy, signal, account);
-    } else demand(exception.expiresAt && new Date(`${exception.expiresAt}T00:00:00Z`).toISOString().slice(0, 10) === exception.expiresAt &&
-      exception.expiresAt >= new Date().toISOString().slice(0, 10), "exception-expired");
+    } else demandCurrentExceptionExpiry(exception.expiresAt, observedToday);
   }
   if (plan.risk === "major") {
     const notices = applicable.filter((entry) => entry.value.kind === "major-notice" && entry.value.baseCommit === owned.repository.head);
@@ -246,6 +258,7 @@ export async function observeUpgradeGovernance(runtimePolicy: RuntimePolicy, inp
   const finalPolicy = await captureRuntimePolicy(generator, { signal }); account(finalPolicy);
   demand(finalPolicy.projectionDigest === runtimePolicy.projectionDigest, "runtime-policy-changed");
   signal.throwIfAborted(); readRuntimePolicy(runtimePolicy);
+  demandUnexpiredExceptions(owned.manifest.exceptions);
   const handle: GovernanceObservation = freezeRuntimeValue({ repository: request.repository, repositoryId: request.repositoryId,
     baseCommit: owned.repository.head, cohortComment: selected.commentId, targetDigest: cohort.target.digest, role: plan.role, plan,
     decisionDigest: decisions.digest, evidenceDigest: runtimeDigest([discovery.repositories, decisions.digest, proofs]),
@@ -258,4 +271,6 @@ export function readOwnedGovernance(handle: GovernanceObservation): OwnedGoverna
 export async function recheckUpgradeGovernance(handle: GovernanceObservation): Promise<void> {
   const owned = readOwnedGovernance(handle); const fresh = await observeUpgradeGovernance(owned.runtimePolicy, owned.request, owned.signal ? { signal: owned.signal } : {});
   demand(fresh.evidenceDigest === handle.evidenceDigest && fresh.baseCommit === handle.baseCommit, "governance-changed");
+  readOwnedGovernance(handle);
+  demandUnexpiredExceptions(readOwnedPolicyObservation(readOwnedGovernance(fresh).policy).manifest.exceptions);
 }

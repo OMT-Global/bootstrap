@@ -8,7 +8,7 @@ import { boundedValue, ObservationFailure, PublicObservationRead, publicHead, pu
 import { bindBrokerController } from "./upgrade-read-channel.js";
 import { runtimePolicyProjectionConflict, runtimePolicyProjectionSchema, type RuntimePolicyProjection } from "./upgrade-runtime-schema.js";
 
-export { governanceRole, type RuntimePolicyProjection } from "./upgrade-runtime-schema.js";
+export { governanceRole, NATIVE_PREPUBLICATION_CONTRACT, type RuntimePolicyProjection } from "./upgrade-runtime-schema.js";
 
 export const RUNTIME_CONTROLLER = Object.freeze({ repository: "OMT-Global/bootstrap", id: 1194768990 });
 export const runtimeDigest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -70,8 +70,10 @@ export async function captureRuntimePolicy(generator: PublicGeneratorCapture, op
   const handle = Object.freeze({ controllerCommit: generator.sourceCommit, projectionDigest: runtimeDigest(projection), ...read.stats });
   policies.set(handle, Object.freeze({ generator, projection, manifestSha256: sha, ...(signal ? { signal } : {}) })); return handle;
 }
-export function missingRuntimeConfiguration(handle: RuntimePolicy): string[] {
+export function missingRuntimeConfiguration(handle: RuntimePolicy, target: { repositoryId: number; repository: string }): string[] {
   const { projection } = readRuntimePolicy(handle);
   return [!projection.signing && "authorized-signer-unconfigured", !projection.review && "native-review-profile-unconfigured",
-    !projection.app && "publication-app-unconfigured", !projection.attemptDirectory && "attempt-directory-unconfigured"].filter((value): value is string => typeof value === "string");
+    !projection.app && "publication-app-unconfigured", !projection.attemptDirectory && "attempt-directory-unconfigured",
+    !projection.provenance?.targets.some(({ id, repository }) => id === target.repositoryId && repository === target.repository) &&
+      "native-provenance-unconfigured"].filter((value): value is string => typeof value === "string");
 }

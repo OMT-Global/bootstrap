@@ -155,7 +155,7 @@ class PublicFixture {
     return response;
   }
 }
-async function fixture(options: { policyVersion?: string; managed?: boolean; bundlePath?: string; explicitClass?: boolean; targetRawPrefix?: string; targetRawSuffix?: string; canonicalization?: "sorted-utf16-v1"; legal?: boolean; altered?: string; missing?: string; extraClaim?: boolean; alternate?: boolean; exceptions?: number; projectLegal?: boolean; governed?: boolean; manifestTail?: string } = {}) {
+async function fixture(options: { policyVersion?: string; managed?: boolean; bundlePath?: string; explicitClass?: boolean; targetRawPrefix?: string; targetRawSuffix?: string; canonicalization?: "sorted-utf16-v1"; legal?: boolean; altered?: string; missing?: string; extraClaim?: boolean; alternate?: boolean; exceptions?: number; projectLegal?: boolean; governed?: boolean; manifestTail?: string; attemptDirectory?: string } = {}) {
   const directory = await trustedFixtureDirectory(".policy-observation-");
   roots.push(directory);
   const home = path.join(directory, "home"); const sourceRoot = path.join(directory, "source"); const publisherRoot = path.join(directory, "publisher"); const empty = path.join(directory, "empty");
@@ -176,6 +176,7 @@ async function fixture(options: { policyVersion?: string; managed?: boolean; bun
   const raw = { version: 1 as const, project: { owner: "OMT-Global", name: identity.repository.split("/")[1]!, visibility: "public" as const, defaultBranch: "main" }, archetype: { kind: "generic-empty" as const },
     ...(options.governed ? { fleetRuntime: {
       schemaVersion: 1 as const, organization: "OMT-Global", repositories: [identity],
+      ...(options.attemptDirectory ? { attemptDirectory: options.attemptDirectory } : {}),
       governance: { ...identity, issue: governanceIssue },
       actors: [{ id: governanceActor.id, login: governanceActor.login, roles: ["cohort" as const, "pilot" as const] }]
     } } : {}),
@@ -227,8 +228,8 @@ async function inventory(data: Awaited<ReturnType<typeof fixture>>) {
   return { ...result, report: JSON.parse(result.output), row: JSON.parse(result.output).repositories.find((row: { repository: string }) => row.repository === repository) };
 }
 
-async function governedRequest(manifestTail?: string) {
-  const data = await fixture({ governed: true, policyVersion: "1.0.1", ...(manifestTail ? { manifestTail } : {}) });
+async function governedRequest(options: { manifestTail?: string; attemptDirectory?: string } = {}) {
+  const data = await fixture({ governed: true, policyVersion: "1.0.1", ...options });
   const { network, target, head } = data;
   const { id: repositoryId, repository } = RUNTIME_CONTROLLER;
   const cohort = {
@@ -272,9 +273,33 @@ describe("governed dry run with real ownership and fabricated provider", () => {
       plan: { repo: RUNTIME_CONTROLLER.repository, repoClass: "cli", role: "pilot", risk: "patch", pilotOutcome: "pending", status: "review-required" },
       independentReview: "pending",
       publicationBlockers: ["authorized-signer-unconfigured", "native-review-profile-unconfigured",
-        "publication-app-unconfigured", "attempt-directory-unconfigured"]
+        "publication-app-unconfigured", "attempt-directory-unconfigured", "native-provenance-unconfigured"]
     });
     expect(data.network.calls.some(({ url }) => new URL(url).pathname === "/repos/OMT-Global/bootstrap/issues/62/comments")).toBe(true);
+    expect(data.network.calls.every(({ init }) => init.method === "GET" && !new Headers(init.headers).has("authorization"))).toBe(true);
+  });
+
+  it("reports only the selected repository's unresolved journal and keeps planning if the journal is unavailable", async () => {
+    const root = await trustedFixtureDirectory(".fleet-attempt-journal-");
+    roots.push(root);
+    const journal = path.join(root, "attempts");
+    await mkdir(journal, { mode: 0o700 });
+    const data = await governedRequest({ attemptDirectory: journal });
+    const observe = async () => {
+      const result = await runGovernedUpgradeCommand(data.requestFile, { json: true });
+      expect(result.exitCode, result.output).toBe(0);
+      expect(result.output).not.toContain(root);
+      const report = JSON.parse(result.output);
+      expect(report).toMatchObject({ status: "planned", publication: "unavailable", authority: "none" });
+      return report.publicationBlockers;
+    };
+    await mkdir(path.join(journal, `repository-${POLICY_PUBLISHER.id}.unresolved`), { mode: 0o700 });
+    expect(await observe()).not.toContain("publication-attempt-blocked");
+    const retained = path.join(journal, `repository-${RUNTIME_CONTROLLER.id}.unresolved`);
+    await mkdir(retained, { mode: 0o700 });
+    expect(await observe()).toContain("publication-attempt-blocked");
+    await rm(journal, { recursive: true });
+    expect(await observe()).toContain("publication-attempt-blocked");
     expect(data.network.calls.every(({ init }) => init.method === "GET" && !new Headers(init.headers).has("authorization"))).toBe(true);
   });
 
@@ -291,7 +316,7 @@ describe("governed dry run with real ownership and fabricated provider", () => {
   });
 
   it("still rejects unrecognized settings in the committed controller manifest", async () => {
-    const data = await governedRequest("futureRuntimeSwitch: true\n");
+    const data = await governedRequest({ manifestTail: "futureRuntimeSwitch: true\n" });
     expect(data.found).toMatchObject({ outcome: "unsupported", reason: "invalid-manifest" });
     const result = await runGovernedUpgradeCommand(data.requestFile, { json: true });
     expect(result.exitCode).toBe(1);

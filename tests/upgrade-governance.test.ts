@@ -9,7 +9,8 @@ const fixtures = vi.hoisted(() => ({ runtime: {} as object, runtimeCaptures: new
   records: [] as any[], decisions: new WeakMap<object, any>(), ci: new WeakMap<object, any>(),
   ciFailure: false, reads: 0, changeOnRepeat: false, discoveryReads: 0, changedFleet: false, pr: {} as any,
   adrText: "# ADR\n\nStatus: Accepted\n", adrChanged: false, nativeDecisions: false,
-  historicalPolicies: new Map<string, any>(), historicalCi: new Map<string, any>(), pulls: new Map<number, any>(), policyMoved: false, movePolicyOnRepeat: false, ciBytes: 100, runtimeBytes: 100, decisionBytes: 100, captureReads: 0 }));
+  historicalPolicies: new Map<string, any>(), historicalCi: new Map<string, any>(), pulls: new Map<number, any>(), policyMoved: false, movePolicyOnRepeat: false, ciBytes: 100, runtimeBytes: 100, decisionBytes: 100, captureReads: 0,
+  duringCapture: undefined as undefined | ((reads: number) => void) }));
 vi.mock("../src/upgrade-runtime-policy.js", async (original) => ({
   ...await original<typeof import("../src/upgrade-runtime-policy.js")>(),
   readRuntimePolicy(value: object) {
@@ -18,12 +19,14 @@ vi.mock("../src/upgrade-runtime-policy.js", async (original) => ({
   },
   captureRuntimePolicy: vi.fn(async (generator: object) => {
     if (generator !== fixtures.generator) throw new Error("unowned generator"); fixtures.captureReads++;
+    fixtures.duringCapture?.(fixtures.captureReads);
     const captured = Object.freeze({ ...fixtures.runtime, requests: 1, receivedBytes: fixtures.runtimeBytes });
     fixtures.runtimeCaptures.add(captured);
     return captured;
   }),
-  missingRuntimeConfiguration(value: object) {
+  missingRuntimeConfiguration(value: object, selected: { repositoryId: number; repository: string }) {
     if (!fixtures.runtimeCaptures.has(value)) throw new Error("unowned runtime");
+    if (selected.repositoryId !== 1 || selected.repository !== "OMT-Global/a") throw new Error("wrong dry-run selection");
     return ["publication-app-unconfigured"];
   }
 }));
@@ -132,7 +135,7 @@ beforeEach(() => {
   fixtures.changeOnRepeat = false; fixtures.ciFailure = false; fixtures.adrChanged = false; fixtures.adrText = "# ADR\n\nStatus: Accepted\n";
   fixtures.nativeDecisions = false; fixtures.historicalCi.clear(); fixtures.historicalPolicies.clear(); fixtures.pulls.clear();
   fixtures.policyMoved = false; fixtures.movePolicyOnRepeat = false;
-  fixtures.ciBytes = 100; fixtures.runtimeBytes = 100; fixtures.decisionBytes = 100; fixtures.captureReads = 0;
+  fixtures.ciBytes = 100; fixtures.runtimeBytes = 100; fixtures.decisionBytes = 100; fixtures.captureReads = 0; fixtures.duringCapture = undefined;
   fixtures.discovery = { status: "complete", organization: "OMT-Global", requests: 1, receivedBytes: 100, repositories: [] };
   const members = [];
   for (const id of [1, 2]) {
@@ -431,6 +434,21 @@ describe("current human decision gates", () => {
     expect((await observe()).role).toBe("pilot");
     exception.expiresAt = "2000-01-01"; fixtures.records[1].value.exceptionDigest = runtimeDigest(exception); fixtures.records[1].value.expiresAt = exception.expiresAt;
     await expect(observe()).rejects.toThrow("exception-expired");
+  });
+  it("rejects a temporary exception expiring during the final governance refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-11-15T23:59:59.000Z"));
+      const exception = { id: "temporary", policy: "example", scope: "repository", rationale: "fixture", approvedBy: "operator",
+        issue: "https://github.com/OMT-Global/bootstrap/issues/62", permanent: false, expiresAt: "2026-11-15" };
+      source(1).manifest.exceptions.push(exception);
+      fixtures.records.push(recordDecision(101, { schemaVersion: 1, kind: "exception", cohort: 100, repositoryId: 1,
+        targetDigest: target.digest, exceptionDigest: runtimeDigest(exception), expiresAt: exception.expiresAt }));
+      const owned = await observe();
+      fixtures.duringCapture = (reads) => { if (reads === 4) vi.setSystemTime(new Date("2026-11-16T00:00:00.000Z")); };
+      await expect(recheckUpgradeGovernance(owned)).rejects.toThrow("exception-expired");
+      expect(fixtures.captureReads).toBe(4);
+    } finally { vi.useRealTimers(); }
   });
   it("requires major notification plus an actual current Accepted ADR", async () => {
     fixtures.records[0].value.target.version = "2.0.0"; source(1).target.policy.version = "2.0.0"; source(2).target.policy.version = "2.0.0";

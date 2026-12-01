@@ -6,6 +6,7 @@ import { observeUpgradeGovernance, readOwnedGovernance } from "./upgrade-governa
 import { decode, readRegular } from "./upgrade-host.js";
 import { observeManagedCi, readOwnedCiObservation } from "./upgrade-pilot-ci.js";
 import { observePublicPolicies, POLICY_PUBLISHER, readOwnedPolicyObservation, type OwnedPolicyObservation } from "./upgrade-policy.js";
+import { publicationRepositoryBlocked } from "./upgrade-publication-state.js";
 import { ObservationFailure, PublicObservationRead, publicHead, publicRepository, resolvePublicCommit } from "./upgrade-public-read.js";
 import { captureRuntimePolicy, missingRuntimeConfiguration, parseUpgradeRuntimeRequest, readRuntimePolicy } from "./upgrade-runtime-policy.js";
 import type { FleetUpgradePlanEntry } from "./upgrades.js";
@@ -52,7 +53,10 @@ export async function runGovernedUpgrade(input: unknown, options: { signal?: Abo
     unavailable = "governance-unavailable";
     const observation = await observeUpgradeGovernance(policy, request, { signal });
     if (readOwnedGovernance(observation).runtimePolicy !== policy) return blocked(unavailable);
-    const publicationBlockers = missingRuntimeConfiguration(policy);
+    const publicationBlockers = missingRuntimeConfiguration(policy, observation);
+    if (readRuntimePolicy(policy).projection.attemptDirectory && await publicationRepositoryBlocked(policy, observation.repositoryId)) {
+      publicationBlockers.push("publication-attempt-blocked");
+    }
     signal.throwIfAborted();
     const { repositoryId, baseCommit, cohortComment, targetDigest, plan, independentReview } = observation;
     return { ...reportScope, status: "planned", repositoryId, baseCommit, cohortComment, targetDigest, plan,

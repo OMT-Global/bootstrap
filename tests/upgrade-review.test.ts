@@ -1,11 +1,13 @@
+import { claimPublicationAttempt, closePublicationAttempt, describePublicationAttempt, recordPublicationReconciliation, publicationRepositoryBlocked } from "../src/upgrade-publication-state.js";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const fixture = vi.hoisted(() => ({ root: "", key: "", empty: "", policy: {} as object, projection: {} as any,
+const fixture = vi.hoisted(() => ({ root: "", key: "", empty: "", policy: {} as object, projection: {} as any, generator: {} as any,
   hooks: new WeakMap<object, any>(), checked: new WeakMap<object, any>(), natives: new WeakMap<object, any>(),
+  governance: new WeakMap<object, any>(), observations: new WeakMap<object, any>(), duringGovernanceCheck: undefined as undefined | (() => void),
   commands: [] as any[], keyCalls: 0, hookDisposals: 0, nativeFailure: false, cleanupFailure: false,
   duringReview: undefined as undefined | ((directory: string) => Promise<void>), workspaces: [] as string[],
   duringFinalCheck: undefined as undefined | (() => void) }));
@@ -21,8 +23,22 @@ vi.mock("node:fs/promises", async (original) => {
     }
   };
 });
-vi.mock("../src/upgrade-runtime-policy.js", () => ({ readRuntimePolicy(value: object) {
-  if (value !== fixture.policy) throw new Error("unowned policy"); return { projection: fixture.projection };
+vi.mock("../src/upgrade-runtime-policy.js", async (original) => ({
+  ...await original<typeof import("../src/upgrade-runtime-policy.js")>(),
+  readRuntimePolicy(value: object) {
+    if (value !== fixture.policy) throw new Error("unowned policy");
+    return { projection: fixture.projection, generator: fixture.generator };
+  }
+}));
+vi.mock("../src/upgrade-governance.js", () => ({
+  readOwnedGovernance(value: object) { const owned = fixture.governance.get(value); if (!owned) throw new Error("unowned governance"); return owned; },
+  recheckUpgradeGovernance: vi.fn(async (value: object) => {
+    if (!fixture.governance.has(value)) throw new Error("unowned governance");
+    fixture.duringGovernanceCheck?.();
+  })
+}));
+vi.mock("../src/upgrade-policy.js", () => ({ readOwnedPolicyObservation(value: object) {
+  const owned = fixture.observations.get(value); if (!owned) throw new Error("unowned observation"); return owned;
 } }));
 vi.mock("../src/upgrade-host.js", async (original) => {
   const actual = await original<typeof import("../src/upgrade-host.js")>();
@@ -59,15 +75,22 @@ vi.mock("../src/upgrade-validation.js", () => ({
     const commit = git(data.repo, data.env, ["hash-object", "-t", "commit", "-w", "--stdin"], raw).toString().trim();
     git(data.repo, data.env, ["update-ref", "refs/heads/codex/bootstrap-signed-candidate", commit]);
     const bundle = git(data.repo, data.env, ["bundle", "create", "--version=2", "-", "refs/heads/codex/bootstrap-public-base", "refs/heads/codex/bootstrap-signed-candidate"]);
-    const handle = Object.freeze({}); fixture.checked.set(handle, { facts: { ...data.facts, candidateCommit: commit }, bundle, raw: Buffer.from(raw) });
+    const handle = Object.freeze({}); fixture.checked.set(handle, { facts: { ...data.facts, candidateCommit: commit }, bundle, raw: Buffer.from(raw),
+      preparation: data.preparation, observation: data.observation, preparedFacts: data.preparedFacts });
     fixture.hooks.delete(ticket); return handle;
   },
   describeCheckedCandidate(value: object) { const data = fixture.checked.get(value); if (!data) throw new Error("unowned checked"); return data.facts; },
+  describeCheckedPreparation(value: object, preparation: object, observation: object) {
+    const data = fixture.checked.get(value);
+    if (!data || data.preparation !== preparation || data.observation !== observation) throw new Error("unowned preparation");
+    return { facts: data.preparedFacts, separateProvenancePolicy: data.separateProvenancePolicy ?? false };
+  },
   copyCheckedCandidateBundle(value: object) { const data = fixture.checked.get(value); if (!data) throw new Error("unowned checked"); return Buffer.from(data.bundle); },
   discardCandidateHook(value: object) { if (!fixture.hooks.has(value)) throw new Error("unowned hook"); fixture.hooks.delete(value); fixture.hookDisposals++; },
   discardCheckedCandidate(value: object) { fixture.checked.delete(value); }
 }));
 vi.mock("../src/upgrade-review-native.js", () => ({
+  NATIVE_HELPER_SHA256: "f".repeat(64),
   async runOwnedNativeReview(request: any, policy: object) {
     if (policy !== fixture.policy || fixture.nativeFailure) throw new Error("fabricated native refusal");
     fixture.workspaces.push(request.directory); await fixture.duringReview?.(request.directory);
@@ -80,7 +103,11 @@ vi.mock("../src/upgrade-review-native.js", () => ({
   settleNativeReviewCompletion(handle: object) { const result = fixture.natives.get(handle); if (!result) throw new Error("unowned native"); fixture.natives.delete(handle); return result; }
 }));
 import { verifyGitSnapshot } from "../src/upgrade-git.js";
+import { recheckUpgradeGovernance, type GovernanceObservation } from "../src/upgrade-governance.js";
 import { neutralEnvironment } from "../src/upgrade-host.js";
+import { generateProvenanceSigningKeyPair } from "../src/provenance.js";
+import { prepareNativePrepublicationOperation, readNativePrepublicationOperation } from "../src/upgrade-native-operation.js";
+import type { PreparedUpgrade } from "../src/upgrade-preparation.js";
 import { readAuthorizedSignature, signCandidateHook } from "../src/upgrade-signing.js";
 import { reviewCheckedCandidate, readReviewedCandidate } from "../src/upgrade-review.js";
 import { auditControlledReviewWorkspace, disposeControlledReviewWorkspace, openControlledReviewWorkspace, reviewWorkspaceContext } from "../src/upgrade-review-workspace.js";
@@ -97,7 +124,8 @@ let expectedFiles: Array<{ path: string; mode: "100644" | "100755"; bytes: Buffe
 beforeEach(async () => {
   fixture.root = await mkdtemp(path.join(os.tmpdir(), "fleet-native-fixture-")); fixture.empty = path.join(fixture.root, "empty"); await mkdir(fixture.empty, { mode: 0o700 });
   fixture.key = path.join(fixture.root, "ephemeral-key"); fixture.policy = Object.freeze({}); fixture.commands = []; fixture.workspaces = [];
-  fixture.keyCalls = 0; fixture.hookDisposals = 0; fixture.nativeFailure = false; fixture.cleanupFailure = false; fixture.duringReview = undefined; fixture.duringFinalCheck = undefined;
+  fixture.keyCalls = 0; fixture.hookDisposals = 0; fixture.nativeFailure = false; fixture.cleanupFailure = false;
+  fixture.duringReview = undefined; fixture.duringFinalCheck = undefined; fixture.duringGovernanceCheck = undefined;
   const repo = path.join(fixture.root, "repo"); await mkdir(repo);
   const env = { ...neutralEnvironment(fixture.empty, fixture.root), GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
     GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid", GIT_AUTHOR_DATE: "@1767225600 +0000", GIT_COMMITTER_DATE: "@1767225600 +0000" };
@@ -236,5 +264,111 @@ describe("review consumer with fabricated native completion", () => {
     if (kind === "source mutation") fixture.duringReview = async (directory) => { await writeFile(path.join(directory, "source/README.md"), "changed\n"); };
     if (kind === "cleanup uncertainty") fixture.cleanupFailure = true;
     await expect(reviewCheckedCandidate(checked, policy())).rejects.toThrow();
+  });
+});
+
+describe("native prepublication operation from owned review and preparation", () => {
+  async function prepare() {
+    const data = fixture.hooks.get(ticket)!;
+    const preparation = Object.freeze({}) as PreparedUpgrade;
+    const observation = Object.freeze({});
+    const generator = { sourceCommit: "a".repeat(40), sourceSha256: "b".repeat(64) };
+    const target = { ref: "refs/tags/v1.2.3", commit: "c".repeat(40), sha256: "d".repeat(64), canonicalization: "legacy" };
+    const supported = { publicManifestRequired: true, publicManifestPath: "provenance/runs", failClosedForRequiredMaterialChanges: true,
+      privateSinkReference: "logical-name", literalSecretsProhibited: true, secretReplacement: "typed-placeholder" };
+    const provenance = { contractId: "fleet-native-prepublication-v1", targets: [{ repository: data.facts.repository, id: data.facts.repositoryId,
+      policy: target, publisher: { workloadId: "native-publisher", appId: 101, installationId: 102, actorId: 103, workflowId: 104, workflowSha: "e".repeat(40) } }],
+      reviewer: { principal: fixture.projection.review.reviewerPrincipal, login: "native-reviewer" },
+      nativeSigner: { principal: "native-signer", keyReference: "public-key", trustedPublicKeys: [generateProvenanceSigningKeyPair().publicKey] },
+      privateCapture: { requirement: "required", admissionDomain: "bootstrap-fleet-native-capture-admission", configurationId: "fixture", categoryPolicyId: "fixture" },
+      artifact: { transport: "github-actions-artifact-v1", namespace: "provenance/runs" } };
+    fixture.generator = generator;
+    fixture.policy = Object.freeze({ controllerCommit: generator.sourceCommit, projectionDigest: "f".repeat(64) });
+    fixture.projection.provenance = provenance;
+    fixture.projection.governance = { id: 1194768990, issue: 62 };
+    const preparedFacts = { ...data.facts, baseTree: "1".repeat(40), tree: data.facts.preparedTree,
+      generatorCommit: generator.sourceCommit, generatorSourceSha256: generator.sourceSha256,
+      targetRef: target.ref, targetSha256: target.sha256, sourceVersion: "1.2.2", targetVersion: "1.2.3", risk: "patch" };
+    Object.assign(data, { preparation, observation, preparedFacts });
+    const policyFields = { provenance: supported, standard: "public-repository-standard",
+      security: { requiredControls: ["provenance-attestation"], responseTargets: { acknowledgePrivateReportBusinessDays: 2,
+        triageCalendarDays: 7, criticalRemediateOrContainCalendarDays: 7, highRemediateCalendarDays: 30 } },
+      rules: [{ id: "PRS-PROV-001", area: "provenance",
+      severity: "blocking", summary: "Required provenance is signed, redacted, and captured without literal secrets." }] };
+    const observed = { repository: { id: data.facts.repositoryId, repository: data.facts.repository, head: data.facts.baseCommit, tree: preparedFacts.baseTree, defaultBranch: "main" },
+      source: { policy: { ...structuredClone(policyFields), version: "1.2.2" } }, target: { policy: { ...structuredClone(policyFields), version: "1.2.3" } },
+      targetBinding: { ref: target.ref, commit: target.commit, canonicalSha256: target.sha256 }, generator };
+    fixture.observations.set(observation, observed);
+    const governance = Object.freeze({ repositoryId: data.facts.repositoryId, repository: data.facts.repository, baseCommit: data.facts.baseCommit,
+      targetDigest: target.sha256, decisionDigest: "2".repeat(64), evidenceDigest: "3".repeat(64), cohortComment: 82,
+      role: "pilot", plan: { role: "pilot", risk: "patch", status: "review-required" } }) as GovernanceObservation;
+    const governed = { runtimePolicy: fixture.policy, request: { generatorCommit: generator.sourceCommit, target }, policy: observation };
+    fixture.governance.set(governance, governed);
+    const checked = await signCandidateHook(ticket, policy());
+    const reviewed = await reviewCheckedCandidate(checked, policy());
+    return { checked, reviewed, preparation, governance, governed, observed, provenance, preparedFacts };
+  }
+
+  it("connects the original reviewed candidate to a persistent journal claim", async () => {
+    const { reviewed, preparation, governance } = await prepare();
+    fixture.projection.attemptDirectory = await realpath(fixture.empty);
+    const operation = prepareNativePrepublicationOperation(reviewed, preparation, governance);
+    await expect(claimPublicationAttempt(policy(), { ...operation })).rejects.toThrow();
+    const data = await readNativePrepublicationOperation(operation);
+    expect(await publicationRepositoryBlocked(policy(), 42)).toBe(false);
+    const claim = await claimPublicationAttempt(policy(), operation);
+    expect(describePublicationAttempt(claim)).toMatchObject({
+      operationId: data.operationId, phase: "ready", lastAttempt: "none", barrier: "retained",
+      intent: { repository: data.context.subject.repository, candidateCommit: data.context.subject.commitSha, operationContextSha256: data.operationContextSha256 }
+    });
+    expect(await publicationRepositoryBlocked(policy(), 42)).toBe(true);
+    expect((await recordPublicationReconciliation(claim, "cancelled")).phase).toBe("reconcile-required");
+    await closePublicationAttempt(claim);
+    await expect(claimPublicationAttempt(policy(), operation)).rejects.toThrow();
+  });
+
+  it("rechecks current governance and emits a stable bounded context without private runtime data", async () => {
+    const { checked, reviewed, preparation, governance } = await prepare();
+    const operation = prepareNativePrepublicationOperation(reviewed, preparation, governance);
+    const facts = await readNativePrepublicationOperation(operation);
+    expect(recheckUpgradeGovernance).toHaveBeenCalledWith(governance);
+    expect(facts.context).toMatchObject({ contractId: "fleet-native-prepublication-v1", repositoryId: "42",
+      subject: { repository: "OMT-Global/fixture", commitSha: readReviewedCandidate(reviewed).facts.candidate.candidateCommit },
+      branch: "refs/heads/codex/fixture-upgrade", baseRef: "refs/heads/main", governance: { issue: 62, cohortComment: 82, role: "pilot" } });
+    expect(facts.review).toMatchObject({ publicLogin: "native-reviewer", githubApproval: "not-issued" });
+    expect(JSON.stringify(facts)).not.toMatch(/author-fixture|new-reviewer-session|childPid|privateKey|runUrl/);
+    expect(Object.isFrozen(facts.context.targetPolicy)).toBe(true);
+    expect(await readNativePrepublicationOperation(operation)).toEqual(facts);
+    await expect(readNativePrepublicationOperation({ ...operation })).rejects.toThrow("operation is unavailable");
+    fixture.duringGovernanceCheck = () => fixture.checked.delete(checked);
+    await expect(readNativePrepublicationOperation(operation)).rejects.toThrow("unowned checked");
+  });
+
+  it.each(["copied review", "copied preparation", "copied governance", "wrong policy owner", "no stage", "wrong policy commit",
+    "unsupported required transport", "stronger top-level policy", "stronger security policy", "stronger provenance rule", "separate policy",
+    "wrong tree", "wrong generator", "changed target", "unmapped principal"])("refuses %s before a current governance read", async (kind) => {
+    const { checked, reviewed, preparation, governance, governed, observed, provenance, preparedFacts } = await prepare();
+    if (kind === "wrong policy owner") governed.runtimePolicy = Object.freeze({});
+    if (kind === "no stage") delete fixture.projection.provenance;
+    if (kind === "wrong policy commit") observed.targetBinding.commit = "f".repeat(40);
+    if (kind === "unsupported required transport") Object.assign(observed.target.policy.provenance, { format: "sigstore-v1" });
+    if (kind === "stronger top-level policy") Object.assign(observed.target.policy, { publicProvenance: { signatureAlgorithm: "sigstore-dsse" } });
+    if (kind === "stronger security policy") Object.assign(observed.target.policy.security, { publicProvenance: { signatureAlgorithm: "sigstore-dsse" } });
+    if (kind === "stronger provenance rule") observed.target.policy.rules.push({ id: "PRS-PROV-002", area: "provenance", severity: "blocking", summary: "Require PR-bound evidence." });
+    if (kind === "separate policy") fixture.checked.get(checked)!.separateProvenancePolicy = true;
+    if (kind === "wrong tree") preparedFacts.tree = "0".repeat(40);
+    if (kind === "wrong generator") preparedFacts.generatorSourceSha256 = "0".repeat(64);
+    if (kind === "changed target") preparedFacts.targetSha256 = "0".repeat(64);
+    if (kind === "unmapped principal") provenance.reviewer.principal = "different-reviewer";
+    expect(() => prepareNativePrepublicationOperation(kind === "copied review" ? { ...reviewed } : reviewed,
+      kind === "copied preparation" ? { ...preparation } : preparation, kind === "copied governance" ? { ...governance } : governance)).toThrow();
+    expect(recheckUpgradeGovernance).not.toHaveBeenCalled();
+  });
+
+  it("stops on a failed fresh governance read", async () => {
+    const { reviewed, preparation, governance } = await prepare();
+    const operation = prepareNativePrepublicationOperation(reviewed, preparation, governance);
+    fixture.duringGovernanceCheck = () => { throw new Error("governance-changed"); };
+    await expect(readNativePrepublicationOperation(operation)).rejects.toThrow("governance-changed");
   });
 });

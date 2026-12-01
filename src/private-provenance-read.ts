@@ -76,7 +76,7 @@ export interface PrivateReadPorts {
   now(): Date;
   state: PrivateApprovalStore;
   /** Fixed decrypt producer verifies receipt/public binding, exact version/retention/AEAD; transfers ownership of its returned bytes. */
-  loadVerifiedBundle(request: Readonly<PrivateReadRequest>): Promise<Uint8Array>;
+  loadVerifiedBundle(request: Readonly<PrivateReadRequest>, revalidateReservation: () => Promise<void>): Promise<Uint8Array>;
   /** Durable audit producer returns signed exact-event acknowledgment, never a success boolean. */
   audit(event: Uint8Array, evidence: PrivateReadAuditEvidence): Promise<Uint8Array>;
 }
@@ -128,7 +128,11 @@ function authorize(documents: PrivateReadDocuments, observed: PrivateReadObserva
     requireControl(same(request[field], approval[field]));
   }
   requireControl(same([...request.requestedCategoryIds].sort(), [...approval.categoryIds].sort()));
-  return { approval, request };
+  return { approval, request, requestKeyFingerprint: verified.fingerprint };
+}
+/** Pure signed-scope verification. It does not establish transport, receipt or plaintext release authority. */
+export function verifyPrivateReadDocuments(documents: PrivateReadDocuments, observed: PrivateReadObservation, now: Date) {
+  return authorize(documents, observed, now);
 }
 function verifyRevocation(documents: Omit<PrivateReadDocuments, "request">, revocation: Uint8Array, observed: PrivateReadObservation, now: Date) {
   const approval = verifyApproval(documents, observed, now, "revoke");
@@ -363,12 +367,15 @@ export function createPrivateReadCoordinator(ports: PrivateReadPorts) {
       try {
         authorize(documents, observed, ports.now());
         await record("attempt", observed, reserved);
-        const beforeLoad = await ports.observe();
-        authorize(documents, beforeLoad, ports.now()); requireControl(same(observed, beforeLoad));
-        const beforeDecrypt = await readState(ports.state, key, approval, digest);
-        requireControl(beforeDecrypt?.state.state === "reserved" && beforeDecrypt.state.operationId === operationId);
-        authorize(documents, beforeLoad, ports.now());
-        const loaded = await ports.loadVerifiedBundle(Object.freeze(structuredClone(request)));
+        const checkReservation = async () => {
+          const currentAuthority = await ports.observe();
+          authorize(documents, currentAuthority, ports.now()); requireControl(same(observed, currentAuthority));
+          const currentState = await readState(ports.state, key, approval, digest);
+          requireControl(currentState?.versionId === reserved.versionId && same(currentState.state, reserved.state));
+          authorize(documents, currentAuthority, ports.now());
+        };
+        await checkReservation();
+        const loaded = await ports.loadVerifiedBundle(Object.freeze(structuredClone(request)), checkReservation);
         requireControl(loaded instanceof Uint8Array && loaded.byteLength > 0 && loaded.byteLength <= 1_048_576);
         plaintext = Buffer.from(loaded); loaded.fill(0);
         validatePrivateBundle(plaintext, request.requestedCategoryIds);

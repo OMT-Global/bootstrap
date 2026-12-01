@@ -49,7 +49,7 @@ describe("Bootstrap MIT adoption and factual dependency notices", () => {
       "commander@14.0.3",
       "commonmark@0.31.2",
       "entities@3.0.1",
-      "jose@6.2.17",
+      "jose@6.2.18",
       "mdurl@1.0.1",
       "minimist@1.2.8",
       "spdx-license-list@6.12.0",
@@ -119,6 +119,31 @@ describe("Bootstrap MIT adoption and factual dependency notices", () => {
     expect(sha256(await readFile("node_modules/@types/commonmark/LICENSE"))).toBe(
       "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
     );
+  });
+
+  it("lists exact sources for every locked runtime dependency", async () => {
+    const lock = JSON.parse(await readFile("package-lock.json", "utf8")) as {
+      packages: Record<string, { version: string; resolved: string; dev?: boolean }>;
+    };
+    const expected = new Set(Object.entries(lock.packages)
+      .filter(([location, entry]) => location.startsWith("node_modules/") && !entry.dev)
+      .map(([location, entry]) => {
+        const name = location.split("node_modules/").at(-1);
+        return `${name}@${entry.version} ${entry.resolved}`;
+      }));
+
+    const manifest = await loadManifest("project.bootstrap.yaml");
+    const sources = manifest.license!.thirdPartyNotices
+      .filter((entry) => entry.kind === "dependency")
+      .flatMap((entry) => {
+        if (entry.name !== "AWS SDK and Smithy runtime dependencies") {
+          return [`${entry.name} ${entry.source}`];
+        }
+        return [...(entry.notice ?? "").matchAll(/^- (\S+) — (\S+);/gm)]
+          .map(([, name, source]) => `${name} ${source}`);
+      });
+
+    expect(sources.sort()).toEqual([...expected].sort());
   });
 
   it("requires adoption evidence even when LICENSE is unchanged", async () => {

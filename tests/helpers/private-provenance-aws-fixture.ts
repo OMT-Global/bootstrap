@@ -4,10 +4,11 @@ import { vi } from "vitest";
 import { STSClient } from "@aws-sdk/client-sts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { generateProvenanceSigningKeyPair, provenanceSigningKeyFingerprint } from "../../src/provenance.js";
+import { provenanceSigningKeyFingerprint, type ProvenanceSigningKeyPair } from "../../src/provenance.js";
 import { controlHash, controlWire, type PrivateControlKey } from "../../src/private-provenance-control.js";
 import { deploymentRolePurposes, verifyCurrentPointer, verifyInstalledDeployment, type DeploymentBootstrap } from "../../src/private-provenance-deployment.js";
 import { establishPrivateRoleIdentity } from "../../src/private-provenance-identity.js";
+import { fixtureSigningKey } from "./provenance-fixture-signing-key.js";
 
 const issuedAt = "2026-11-15T00:00:00.000Z";
 const validUntil = "2026-11-16T00:00:00.000Z";
@@ -16,10 +17,10 @@ const controlBase = (domain: string) => ({ domain, version: 1, canonicalization:
 
 type Purpose = typeof deploymentRolePurposes[number];
 function fixture(purpose: Purpose) {
-  const pairs = new Map<string, ReturnType<typeof generateProvenanceSigningKeyPair>>();
+  const pairs = new Map<string, ProvenanceSigningKeyPair>();
   const keys: any[] = [];
   function key(purpose: string) {
-    const pair = generateProvenanceSigningKeyPair();
+    const pair = fixtureSigningKey(`fabricated bootstrap AWS fixture slot ${pairs.size}`);
     const fingerprint = provenanceSigningKeyFingerprint(pair.publicKey);
     pairs.set(fingerprint, pair);
     keys.push({ purpose, fingerprint, publicJwk: pair.publicKey, notBefore: issuedAt,
@@ -105,11 +106,11 @@ export async function payloadHarness(purpose: Purpose = "capture", hook?: Hook, 
   const token = await issue(claims);
   const broker = f.binding.workloads.find((w: any) => w.purpose === "read-broker");
   const brokerRole = f.binding.aws.roles.find((r: any) => r.purpose === "read-broker");
-  const peerToken = (audience: string, as: Purpose = "read-broker") => {
+  const peerToken = (audience: string, as: Purpose = "read-broker", overrides: Record<string, unknown> = {}) => {
     const peer = f.binding.workloads.find((w: any) => w.purpose === as);
     const peerRole = f.binding.aws.roles.find((r: any) => r.purpose === as);
     return issue({ ...claims, aud: audience, sub: peerRole.oidcSubject, runner_environment: peer.runnerClass,
-      job_workflow_ref: peer.workflowRef, job_workflow_sha: peer.workflowSha, run_id: "101", check_run_id: "301" });
+      job_workflow_ref: peer.workflowRef, job_workflow_sha: peer.workflowSha, run_id: "101", check_run_id: "301", ...overrides });
   };
   vi.stubEnv("GITHUB_ACTIONS", "true"); vi.stubEnv("GITHUB_TOKEN", "fabricated-github-token");
   vi.stubEnv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fabricated-actions-token");
@@ -122,7 +123,7 @@ export async function payloadHarness(purpose: Purpose = "capture", hook?: Hook, 
   const prefix = "https://api.github.com/repos/fixture/control";
   const job = { id: 999, run_id: 100, run_url: prefix + "/actions/runs/100", head_sha: run.head_sha, status: "in_progress",
     conclusion: null, completed_at: null, labels: worker.runnerClass === "self-hosted" ? ["self-hosted", "linux"] : ["ubuntu-latest"],
-    runner_id: 555, check_run_url: prefix + "/check-runs/300" };
+    runner_id: 555, check_run_url: prefix + "/check-runs/300", started_at: "2026-11-15T00:59:00Z" };
   const brokerRun = { ...run, id: 101, referenced_workflows: [{ path: broker.workflowRef, sha: broker.workflowSha }] };
   const brokerJob = { ...job, id: 998, run_id: 101, run_url: prefix + "/actions/runs/101",
     labels: ["self-hosted", "linux"], check_run_url: prefix + "/check-runs/301" };

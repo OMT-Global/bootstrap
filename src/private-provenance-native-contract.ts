@@ -6,6 +6,7 @@ export const NATIVE_STAGE = "fleet-native-prepublication-v1";
 export const NATIVE_REVIEW_MARKER = "bootstrap-fleet-native-review-v1";
 export const NATIVE_SIGNING_ROUTE = "/signing-intent";
 export const NATIVE_INTENT = "bootstrap-fleet-native-public-signing-intent";
+export const NATIVE_CAPTURE_ADMISSION_ROUTE = "/native-admission";
 export const NATIVE_ADMISSION = "bootstrap-fleet-native-capture-admission";
 export const NATIVE_EXPORT = "bootstrap-fleet-native-export-authorization";
 export const nativeDomains = [NATIVE_INTENT, NATIVE_ADMISSION, NATIVE_EXPORT] as const;
@@ -28,7 +29,7 @@ export const nativeStageEnrollment = z.object({
   controllerDomains: z.array(z.enum(nativeDomains)).length(nativeDomains.length)
     .refine((domains) => new Set(domains).size === nativeDomains.length),
   reviewer: z.object({ principal: controlId, login: reviewerLogin }).strict(),
-  targets: z.array(z.object({ repositoryId: numericId, targetPolicy, publisher }).strict()).min(1).max(16)
+  targets: z.array(z.object({ repositoryId: numericId, targetPolicy, publisher, captureProducerId: controlId.optional() }).strict()).min(1).max(16)
 }).strict();
 
 const branch = controlText(255).refine((value) => /^refs\/heads\/[A-Za-z0-9_./-]+$/.test(value)

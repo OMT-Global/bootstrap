@@ -5,6 +5,7 @@ import {
   controlId, controlPurpose, controlSet, controlStorage, controlSubject, controlText, controlTime, controlWire,
   parsePrivateControl, requireControl, verifyPrivateControl, type PrivateControlKey
 } from "./private-provenance-control.js";
+import { verifyPrivateSummaryShape } from "./private-provenance-summaries.js";
 
 const categories = controlSet(controlCategory, 3);
 const scope = { subject: controlSubject, runId: controlId, storage: controlStorage, receiptSha256: controlDigest };
@@ -191,16 +192,8 @@ function auditEvidence(documents: Omit<PrivateReadAuditEvidence, "state">, key: 
     state: { key, versionId: version.versionId, bytes: controlWire(version.state) } };
 }
 
-const summarySchemas = {
-  "decision-summary": z.object({ issue: controlText(2048), decision: controlText(4096), alternatives: z.array(controlText(4096)).max(4), reason: controlText(4096) }).strict(),
-  "review-summary": z.object({ issue: controlText(2048), reviewerId: controlId, result: z.enum(["approved", "changes-requested", "commented"]), findings: z.array(controlText(512)).max(16) }).strict(),
-  "validation-summary": z.object({ checkId: controlId, result: z.enum(["pass", "fail", "skipped"]), passed: z.number().int().min(0).max(1_000_000), failed: z.number().int().min(0).max(1_000_000), revision: z.string().regex(/^[0-9a-f]{40}$/) }).strict()
-};
 function validatePrivateBundle(bytes: Uint8Array, permitted: readonly string[]) {
-  const value = z.object({ schemaVersion: z.literal(1), evidence: z.array(z.object({ category: controlCategory, text: controlText(16_384) }).strict()).min(1).max(64) }).strict()
-    .parse(parsePrivateControl(bytes, 1_048_576, 4));
-  requireControl(same([...new Set(value.evidence.map((e) => e.category))].sort(), [...permitted].sort()));
-  for (const evidence of value.evidence) summarySchemas[evidence.category].parse(parsePrivateControl(Buffer.from(evidence.text), 16_384, 4));
+  requireControl(same(verifyPrivateSummaryShape(bytes), [...permitted].sort()));
 }
 
 const auditEventSchema = z.object({

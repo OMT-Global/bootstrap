@@ -57,7 +57,7 @@ const publicKey = z.object({ kty: z.literal("OKP"), crv: z.literal("Ed25519"), x
 }) }).strict();
 const keySchema = z.object({
   ownerId: controlId, purpose: z.enum(["deployment-root", "controller-admission", "requester-request",
-    "codex-read-approval", "audit-ack", "workload-transport", "requester-transport"]),
+    "codex-read-approval", "audit-ack", "workload-transport", "requester-transport", "producer-submission", "producer-transport"]),
   publicKey, notBefore: controlTime, notAfter: controlTime, revoked: z.boolean()
 }).strict();
 export type PrivateControlKey = z.infer<typeof keySchema>;

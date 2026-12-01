@@ -4,7 +4,7 @@ import { controlDigest, controlHash, controlTime, controlWire, parsePrivateContr
 import { inspectCurrentDeployment, type CurrentDeployment } from "./private-provenance-deployment.js";
 import { NATIVE_REVIEW_MARKER, nativeCaptureAdmissionSchema, nativeExportAuthorizationSchema,
   nativeSigningIntentSchema, publicReadyVersion } from "./private-provenance-native-contract.js";
-import { signedPublicProvenanceSchema, verifySignedPublicProvenance } from "./provenance.js";
+import { signedPublicProvenanceSchema, verifySignedPublicProvenance, type PublicProvenance } from "./provenance.js";
 
 type NativeRecord = z.output<typeof nativeSigningIntentSchema> | z.output<typeof nativeCaptureAdmissionSchema>
   | z.output<typeof nativeExportAuthorizationSchema>;
@@ -48,22 +48,27 @@ function verifyRecord<T extends NativeRecord>(bytes: Uint8Array, schema: z.ZodTy
   return { verified, local, stage, target, signerKey, binding };
 }
 
+export function requireNativePublicLineage(manifest: PublicProvenance, policySha: string, reviewerLogin: string): void {
+  const [reviewer] = manifest.reviewers;
+  requireControl(manifest.execution.workflow === NATIVE_REVIEW_MARKER
+    && manifest.execution.runUrl === undefined && controlTime.safeParse(manifest.execution.createdAt).success
+    && manifest.reviewers.length === 1 && reviewer?.login === reviewerLogin && reviewer.state === "approved"
+    && manifest.metadata.policy === policySha && manifest.redaction.replacements === 0
+    && Object.keys(manifest.metadata).every((key) => key === "policy" || key === "generator")
+    && (manifest.metadata.generator === undefined || controlDigest.safeParse(manifest.metadata.generator).success));
+}
+
 function verifyIntent(bytes: Uint8Array, current: CurrentDeployment, purpose: "native-public-signer" | "controller", now: Date) {
   const evidence = verifyRecord(bytes, nativeSigningIntentSchema, current, purpose, now);
   const { verified, stage } = evidence;
   const intent = verified.payload;
   const { manifest } = intent;
-  const [reviewer] = manifest.reviewers;
-  requireControl(intent.recipientNativeSignerId === stage.signerId && manifest.execution.workflow === NATIVE_REVIEW_MARKER
-    && manifest.execution.runUrl === undefined && controlTime.safeParse(manifest.execution.createdAt).success
+  requireNativePublicLineage(manifest, intent.targetPolicy.sha256, stage.reviewer.login);
+  requireControl(intent.recipientNativeSignerId === stage.signerId
     && Date.parse(manifest.execution.createdAt) >= Date.parse(evidence.binding.issuedAt)
     && Date.parse(manifest.execution.createdAt) <= Date.parse(intent.issuedAt)
     && manifest.subject.repository === intent.subject.repository && manifest.subject.commitSha === intent.subject.commitSha
     && manifest.subject.ref === intent.branch && manifest.runId === intent.runId
-    && manifest.reviewers.length === 1 && reviewer?.login === stage.reviewer.login && reviewer.state === "approved"
-    && manifest.metadata.policy === intent.targetPolicy.sha256 && manifest.redaction.replacements === 0
-    && Object.keys(manifest.metadata).every((key) => key === "policy" || key === "generator")
-    && (manifest.metadata.generator === undefined || controlDigest.safeParse(manifest.metadata.generator).success)
     && controlHash(controlWire(manifest)) === intent.manifestSha256);
   return evidence;
 }
@@ -100,10 +105,11 @@ export function verifyNativeSigningResponse(responseBytes: Uint8Array, intentByt
 }
 
 export function verifyNativeCaptureAdmission(bytes: Uint8Array, current: CurrentDeployment, now: Date) {
-  const { verified, local, stage, binding } = verifyRecord(bytes, nativeCaptureAdmissionSchema, current, "capture", now);
+  const { verified, local, stage, binding, target } = verifyRecord(bytes, nativeCaptureAdmissionSchema, current, "capture", now);
   const admission = verified.payload;
   const producer = binding.principals.find((actor) => actor.kind === "producer" && actor.id === admission.producerId);
   requireControl(admission.recipientCaptureId === local.id && admission.categoryPolicyId === binding.policy.categoryPolicyId
+    && (target.captureProducerId === undefined || target.captureProducerId === admission.producerId)
     && producer?.repositoryIds.includes(admission.repositoryId) && admission.nativeReview.principal === stage.reviewer.principal
     && admission.nativeReview.login === stage.reviewer.login);
   return verified;

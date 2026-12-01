@@ -279,6 +279,21 @@ describe("installed private deployment authority", () => {
     expect(inspectInstalledDeployment(installed, now).bindingSha256).toBe(installed.bindingSha256);
   });
 
+  it("binds each reviewer ID to one producer with its own semantic and transport keys", () => {
+    const f = fixture();
+    const producer = f.binding.principals.find((actor: { kind: string }) => actor.kind === "producer");
+    producer.categoryIds = ["review-summary"];
+    producer.reviewerId = "reviewer-one";
+    const second = { ...producer, id: "producer-two", reviewerId: "reviewer-two",
+      signingKeyFingerprint: f.key("producer-submission"), transportKeyFingerprint: f.key("producer-transport") };
+    f.binding.principals.push(second);
+    const installed = f.install();
+    expect(installed.binding.principals.find((actor) => actor.reviewerId === second.reviewerId)?.id).toBe(second.id);
+    expect(installed.keys.find((key) => key.fingerprint === second.signingKeyFingerprint)?.ownerId).toBe(second.id);
+    second.reviewerId = producer.reviewerId;
+    denied(f.install);
+  });
+
   const invalidBindings: [string, (b: any) => void][] = [
     ["unknown root field", (b) => { b.extra = true; }],
     ["unknown nested field", (b) => { b.aws.roles[0].extra = true; }],
@@ -326,6 +341,13 @@ describe("installed private deployment authority", () => {
     ["wrong enrolled owner", (b) => { b.principals[1].signingKeyFingerprint = b.principals[0].signingKeyFingerprint; }],
     ["unregistered principal repo", (b) => { b.principals[0].repositoryIds = ["999"]; }],
     ["duplicate principal repo", (b) => { b.principals[0].repositoryIds.push("123"); }],
+    ["reviewer enrollment on requester", (b) => {
+      const requester = b.principals.find((actor: { kind: string }) => actor.kind === "requester");
+      requester.categoryIds = ["review-summary"]; requester.reviewerId = "fixture-reviewer";
+    }],
+    ["reviewer without enrolled review category", (b) => {
+      b.principals.find((actor: { kind: string }) => actor.kind === "producer").reviewerId = "fixture-reviewer";
+    }],
     ["unapproved category", (b) => { b.principals[0].categoryIds = ["raw-prompt"]; }],
     ["unapproved purpose", (b) => { b.principals[0].purposeIds = ["anything"]; }],
     ["exporter semantic key", (b) => { b.workloads.find((w: any) => w.purpose === "public-exporter").signingKeyFingerprint = b.keys[0].fingerprint; }],

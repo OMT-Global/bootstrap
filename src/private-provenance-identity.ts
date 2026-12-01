@@ -7,18 +7,23 @@ import { GetObjectCommand, GetObjectRetentionCommand, PutObjectCommand, S3Client
 import { DecryptCommand, KMSClient } from "@aws-sdk/client-kms";
 import { createLocalJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { z } from "zod";
-import { parseCanonical, PRIVATE_PROVENANCE_LIMITS, RETENTION_MS, timestamp } from "./private-provenance-codec.js";
 import {
-  encodePrivateReadAuditSubmission, inspectPrivateReadAuditSubmission, parsePrivateApprovalStateRecord,
-  privateApprovalStateKey, privateAuditAckSchema, PrivateStateConflict, verifyPrivateReadAuditAck, verifyPrivateReadAuditSubmission,
-  type PrivateApprovalStore, type PrivateReadObservation, type PrivateReadPorts
+  bounded as snapshotBytes, decryptPrivateEnvelope, parseCanonical, parsePrivateEnvelope, privateProvenanceBinding,
+  privateProvenanceKeyContext, PRIVATE_PROVENANCE_LIMITS, receiptPayloadSchema, RETENTION_MS, timestamp, verifyPrivateReceipt,
+  type PrivateProvenanceKeyContext
+} from "./private-provenance-codec.js";
+import {
+  createPrivateReadCoordinator, encodePrivateReadAuditSubmission, inspectPrivateReadAuditSubmission, parsePrivateApprovalStateRecord,
+  privateApprovalStateKey, privateAuditAckSchema, PrivateStateConflict, verifyPrivateReadAuditAck,
+  verifyPrivateReadAuditSubmission, verifyPrivateReadDocuments,
+  type PrivateApprovalStore, type PrivateReadDocuments, type PrivateReadObservation, type PrivateReadPorts, type PrivateReadRequest
 } from "./private-provenance-read.js";
 import { controlBase, controlDigest, controlHash, controlId, controlText, controlWire, parsePrivateControl,
   verifyPrivateControl, type PrivateControlKey } from "./private-provenance-control.js";
 import { createPrivateCiphertextWriter, createPrivateCiphertextVerifier, type PrivateCaptureStorageIntent,
   type PrivateCiphertextStorage, type PrivateCiphertextInspection } from "./private-provenance-storage.js";
 import {
-  inspectInstalledDeployment, verifyCurrentPointer,
+  inspectCurrentDeployment, inspectInstalledDeployment, verifyCurrentPointer,
   type InstalledDeployment, type CurrentDeployment
 } from "./private-provenance-deployment.js";
 import { observeWorkloadPublicGitHubReviews, publicPullRequestContextSchema,
@@ -456,17 +461,18 @@ export async function signPrivateRolePublicProvenance(identity: PrivateRoleIdent
 }
 
 const PAYLOAD_PREFIX = "payloads/captures/";
-function payloadSession(identity: PrivateRoleIdentity, purpose: "capture" | "ciphertext-verifier") {
+function payloadSession(identity: PrivateRoleIdentity, purpose: "capture" | "ciphertext-verifier" | "read-broker") {
   const session = sessions.get(identity);
   insist(session && !session.controller.signal.aborted && Date.now() < session.expires);
   const { binding, workload } = enrollment(session.installed); insist(workload.purpose === purpose);
   return { session, binding, config: { region: REGION as "us-east-2", bucket: binding.aws.buckets.payload,
     prefix: PAYLOAD_PREFIX, serviceKeyArn: binding.aws.keys.serviceArn } };
 }
-function immutableObjectPolicy(session: Session, bucket: string, key: string, versionId: string | undefined, retainUntil?: string) {
+function immutableObjectPolicy(session: Session, bucket: string, key: string, versionId: string | undefined,
+  retainUntil?: string, includeConfig = true) {
   const { binding } = enrollment(session.installed);
   const resource = `arn:aws:s3:::${bucket}/${key}`;
-  const policy = JSON.parse(sessionPolicy(session.installed));
+  const policy = includeConfig ? JSON.parse(sessionPolicy(session.installed)) : { Version: "2012-10-17", Statement: [] };
   if (versionId === undefined) {
     const retention = { StringEquals: { "s3:object-lock-mode": "GOVERNANCE" },
       DateEquals: { "s3:object-lock-retain-until-date": retainUntil } };
@@ -534,58 +540,92 @@ export async function putPrivateRoleCiphertext(identity: PrivateRoleIdentity, by
     }, 30_000);
   } catch { throw new PrivateIdentityError(); }
 }
+function clientKeyReadPolicy(clientArn: string, context: PrivateProvenanceKeyContext) {
+  const entries = Object.entries(context);
+  return JSON.stringify({ Version: "2012-10-17", Statement: [
+    { Effect: "Allow", Action: "kms:Decrypt", Resource: clientArn, Condition: {
+      StringEquals: { "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT", ...Object.fromEntries(
+        entries.map(([key, value]) => [`kms:EncryptionContext:${key}`, value])) },
+      "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": entries.map(([key]) => key) }
+    } }
+  ] });
+}
+
+async function readExactPayload(payload: ReturnType<typeof payloadSession>, locator: PrivateCiphertextStorage, captured: number,
+  abortSignal: AbortSignal, reservation?: { expires: number; revalidate: () => Promise<void> }) {
+  const { session, binding, config } = payload;
+  let lease: Awaited<ReturnType<typeof exchange>> | undefined;
+  let closeBody: (() => void) | undefined;
+  let deadline = Math.min(session.expires, captured + RETENTION_MS, reservation?.expires ?? Infinity);
+  const live = (signal: AbortSignal) => insist(!signal.aborted && captured <= Date.now() && Date.now() < deadline);
+  const verifier = createPrivateCiphertextVerifier(config, {
+    region: REGION,
+    async getObject(request, streamSignal) {
+      const signal = AbortSignal.any([abortSignal, streamSignal]);
+      const current = await fresh(session, signal);
+      deadline = Math.min(deadline, Date.parse(current.pointer.validUntil));
+      live(signal);
+      insist(text(request.VersionId, 1024) && !request.VersionId.includes("${"));
+      const policy = immutableObjectPolicy(session, binding.aws.buckets.payload, request.Key, request.VersionId, undefined, false);
+      const scoped = await exchange(session, policy, signal);
+      if (signal.aborted) { scoped.s3.destroy(); throw new PrivateIdentityError(); }
+      lease = scoped;
+      const active = await pointer(session, signal);
+      deadline = Math.min(deadline, lease.expires, Date.parse(active.pointer.validUntil));
+      if (reservation) await reservation.revalidate();
+      live(signal);
+      const output = await lease.s3.send(new GetObjectCommand(request), { abortSignal: signal });
+      const body = output.Body;
+      const destroy = () => { if (body && "destroy" in body && typeof body.destroy === "function") body.destroy(); };
+      if (signal.aborted) { destroy(); throw new PrivateIdentityError(); }
+      signal.addEventListener("abort", destroy, { once: true });
+      closeBody = () => { signal.removeEventListener("abort", destroy); destroy(); };
+      const normalized = normalizedObject(output);
+      insist(output.LastModified instanceof Date && Number.isFinite(output.LastModified.getTime())
+        && Math.abs(output.LastModified.getTime() - captured) <= binding.policy.clockSkewSeconds * 1000
+        && output.LastModified.getTime() <= Date.now() + binding.policy.clockSkewSeconds * 1000
+        && body && Symbol.asyncIterator in body);
+      return { ...normalized, ContentLength: output.ContentLength, Body: {
+        async *[Symbol.asyncIterator]() {
+          for await (const chunk of body as AsyncIterable<Uint8Array>) { live(signal); yield chunk; }
+        }
+      } };
+    },
+    async getObjectRetention(request, streamSignal) {
+      const signal = AbortSignal.any([abortSignal, streamSignal]);
+      live(signal);
+      insist(lease);
+      const output = await lease.s3.send(new GetObjectRetentionCommand(request), { abortSignal: signal });
+      live(signal);
+      const date = output.Retention?.RetainUntilDate;
+      insist(date instanceof Date && Number.isFinite(date.getTime()) && date.getTime() === captured + RETENTION_MS);
+      return { statusCode: output.$metadata?.httpStatusCode,
+        Retention: { Mode: output.Retention?.Mode, RetainUntilDate: date.toISOString() } };
+    }
+  });
+  try {
+    const result = await verifier.read(locator);
+    clientKey(result.bytes, binding.aws.keys.clientArn);
+    const current = await fresh(session, abortSignal);
+    deadline = Math.min(deadline, Date.parse(current.pointer.validUntil));
+    live(abortSignal);
+    return result;
+  } finally {
+    closeBody?.();
+    lease?.s3.destroy();
+  }
+}
+
 /** Ciphertext-only verifier. No receipt signing, client-key unwrap, plaintext or caller SDK client. */
 export async function inspectPrivateRoleCiphertext(identity: PrivateRoleIdentity, storage: PrivateCiphertextStorage,
   capturedAt: string, signal?: AbortSignal): Promise<PrivateCiphertextInspection> {
   try {
-    const { session, binding, config } = payloadSession(identity, "ciphertext-verifier");
+    const payload = payloadSession(identity, "ciphertext-verifier");
     const locator = structuredClone(storage); const captured = Date.parse(timestamp.parse(capturedAt));
     insist(captured <= Date.now() && Date.now() < captured + RETENTION_MS);
-    return await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
-      let lease: Awaited<ReturnType<typeof exchange>> | undefined; let destroyBody: (() => void) | undefined;
-      const verifier = createPrivateCiphertextVerifier(config, { region: REGION,
-        async getObject(request) {
-          await fresh(session, abortSignal);
-          lease = await exchange(session, immutableObjectPolicy(session, binding.aws.buckets.payload, request.Key, request.VersionId), abortSignal);
-          await pointer({ ...session, ...lease }, abortSignal);
-          insist(!abortSignal.aborted && captured <= Date.now() && Date.now() < captured + RETENTION_MS);
-          const output = await lease.s3.send(new GetObjectCommand(request), { abortSignal }); const body = output.Body;
-          destroyBody = () => { if (body && "destroy" in body && typeof body.destroy === "function") body.destroy(); };
-          if (abortSignal.aborted) { destroyBody(); throw new PrivateIdentityError(); }
-          abortSignal.addEventListener("abort", destroyBody, { once: true });
-          const normalized = normalizedObject(output);
-          insist(output.LastModified instanceof Date && Number.isFinite(output.LastModified.getTime())
-            && Math.abs(output.LastModified.getTime() - captured) <= binding.policy.clockSkewSeconds * 1000
-            && output.LastModified.getTime() <= Date.now() + binding.policy.clockSkewSeconds * 1000
-            && body && Symbol.asyncIterator in body && !abortSignal.aborted);
-          return { ...normalized, ContentLength: output.ContentLength, Body: {
-            async *[Symbol.asyncIterator]() {
-              const chunks: Buffer[] = []; let size = 0; let count = 0;
-              for await (const chunk of body as AsyncIterable<Uint8Array>) {
-                insist(!abortSignal.aborted && Date.now() < session.expires && chunk instanceof Uint8Array
-                  && ++count <= 65_536 && (size += chunk.byteLength) <= PRIVATE_PROVENANCE_LIMITS.envelope);
-                chunks.push(Buffer.from(chunk));
-              }
-              const bytes = Buffer.concat(chunks); clientKey(bytes, binding.aws.keys.clientArn); yield bytes;
-            }
-          } };
-        },
-        async getObjectRetention(request) {
-          insist(lease && !abortSignal.aborted && Date.now() < lease.expires
-            && captured <= Date.now() && Date.now() < captured + RETENTION_MS);
-          const output = await lease.s3.send(new GetObjectRetentionCommand(request), { abortSignal });
-          const date = output.Retention?.RetainUntilDate;
-          insist(date instanceof Date && Number.isFinite(date.getTime()) && date.getTime() === captured + RETENTION_MS);
-          return { statusCode: output.$metadata?.httpStatusCode,
-            Retention: { Mode: output.Retention?.Mode, RetainUntilDate: date.toISOString() } };
-        } });
-      try {
-        const result = await verifier.inspect(locator); await fresh(session, abortSignal);
-        insist(captured <= Date.now() && Date.now() < captured + RETENTION_MS); return result;
-      } finally {
-        if (destroyBody) { abortSignal.removeEventListener("abort", destroyBody); destroyBody(); }
-        lease?.s3.destroy();
-      }
+    return await bounded([payload.session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      const { inspection } = await readExactPayload(payload, locator, captured, abortSignal);
+      return inspection;
     }, 30_000);
   } catch { throw new PrivateIdentityError(); }
 }
@@ -775,7 +815,8 @@ function auditContext(identity: PrivateRoleIdentity) {
 function controlKeyring(installed: InstalledDeployment): PrivateControlKey[] {
   return installed.keys.flatMap((key) => {
     switch (key.purpose) {
-      case "deployment-root": case "requester-request": case "codex-read-approval": case "audit-ack": case "workload-transport":
+      case "deployment-root": case "requester-request": case "codex-read-approval": case "audit-ack":
+      case "workload-transport": case "requester-transport":
         return [{ ownerId: key.ownerId, purpose: key.purpose, publicKey: key.publicJwk,
           notBefore: key.notBefore, notAfter: key.notAfter, revoked: key.revoked }];
       default: return [];
@@ -799,11 +840,335 @@ function verifyAuditScope(body: Uint8Array, binding: InstalledDeployment["bindin
   }
   return { observation, submission };
 }
-function requireAuditSocket(socket: TLSSocket, expectedSpkiSha256: string) {
+function requirePinnedLocalTlsSocket(socket: TLSSocket, expectedSpkiSha256: string) {
   insist(socket instanceof TLSSocket && socket.encrypted && !socket.destroyed && socket.getProtocol());
   const certificate = socket.getX509Certificate();
   insist(certificate && createHash("sha256").update(certificate.publicKey.export({ type: "spki", format: "der" }))
     .digest("hex") === expectedSpkiSha256);
+}
+
+const requesterChallengeRequest = z.object({ requesterId: controlId, requestId: controlId }).strict();
+const requestProof = z.object({
+  ...controlBase("bootstrap-request-proof"), challengeId: controlId, nonce: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+  requestSha256: controlDigest, origin: controlText(512)
+}).strict();
+const encodedReadDocument = z.string().min(1).max(Math.ceil(MAX_DOCUMENT / 3) * 4).transform((value, context) => {
+  const bytes = Buffer.from(value, "base64");
+  if (!bytes.length || bytes.length > MAX_DOCUMENT || bytes.toString("base64") !== value) {
+    context.addIssue({ code: "custom", message: "Invalid signed read document." });
+    return z.NEVER;
+  }
+  return bytes;
+});
+const requesterReadSubmission = z.object({
+  proof: encodedReadDocument, request: encodedReadDocument, approval: encodedReadDocument, delegation: encodedReadDocument
+}).strict();
+type RequesterChallenge = z.infer<typeof requesterChallengeRequest> & { challengeId: string; nonce: string; expires: number };
+type RequesterHandoffClock = { wall: number; elapsed: number };
+export interface PrivateRequesterReadAdmission {
+  readonly requesterId: string;
+  readonly requestId: string;
+}
+const readChallenges = new WeakSet<TLSSocket>();
+const requesterAdmissions = new WeakMap<PrivateRequesterReadAdmission, {
+  identity: PrivateRoleIdentity; socket: TLSSocket; documents: z.infer<typeof requesterReadSubmission>;
+  challenge: RequesterChallenge; expires: number; started: RequesterHandoffClock;
+  signal: AbortSignal | undefined; requestSignal: AbortSignal | undefined
+}>();
+
+function requesterContext(identity: PrivateRoleIdentity) {
+  const { session, binding } = stateSession(identity);
+  const endpoint = binding.endpoints.find((item) => item.purpose === "read");
+  const audit = binding.workloads.find((item) => item.purpose === "audit");
+  insist(endpoint && audit);
+  return { session, binding, endpoint, audit, keys: controlKeyring(session.installed) };
+}
+
+function verifyRequesterSubmission(context: ReturnType<typeof requesterContext>, pending: RequesterChallenge,
+  documents: z.infer<typeof requesterReadSubmission>, now: Date) {
+  const { binding, endpoint, session, audit, keys } = context;
+  const actor = binding.principals.find((item) => item.kind === "requester" && item.id === pending.requesterId);
+  insist(actor);
+  const proof = verifyPrivateControl(documents.proof, requestProof, "requester-transport", keys, now);
+  const p = proof.payload;
+  insist(proof.ownerId === actor.id && proof.fingerprint === actor.transportKeyFingerprint
+    && p.challengeId === pending.challengeId && p.nonce === pending.nonce
+    && p.origin === endpoint.origin && p.requestSha256 === controlHash(documents.request));
+  // The signed request still needs semantic verification. Its repository only selects an enrolled registry entry.
+  const wire = parsePrivateControl(documents.request) as { payload?: { subject?: { repository?: unknown } } };
+  const repo = binding.repositories.find((item) => item.nameWithOwner === wire?.payload?.subject?.repository);
+  insist(repo && actor.repositoryIds.includes(repo.id));
+  const observation: PrivateReadObservation = {
+    configEpoch: binding.epoch, approvalMaxSeconds: binding.policy.approvalMaxSeconds,
+    repositoryId: repo.id, repository: repo.nameWithOwner, requesterId: actor.id,
+    auditOwnerId: audit.id, brokerWorkloadId: session.installed.localWorkloadId, auditBucket: binding.aws.buckets.audit,
+    auditPrefix: "events/", keys
+  };
+  const { request, requestKeyFingerprint } = verifyPrivateReadDocuments(documents, observation, now);
+  insist(requestKeyFingerprint === actor.signingKeyFingerprint && request.requestId === pending.requestId
+    && actor.purposeIds.includes(request.purposeId)
+    && request.requestedCategoryIds.every((category) => actor.categoryIds.includes(category)));
+  return { request, observation };
+}
+
+async function withRequesterConnection<T>(
+  socket: TLSSocket, session: Session, parents: Array<AbortSignal | undefined>, deadline: number,
+  operation: (signal: AbortSignal) => Promise<T>, milliseconds = DEADLINE
+): Promise<T> {
+  const connection = new AbortController();
+  const close = () => connection.abort();
+  socket.once("close", close);
+  try {
+    const remaining = deadline - Date.now();
+    insist(remaining > 0 && !socket.destroyed);
+    return await bounded([connection.signal, session.controller.signal, ...parents.filter((parent) => parent !== undefined)],
+      operation, Math.min(remaining, milliseconds));
+  } finally { socket.removeListener("close", close); }
+}
+
+const requesterHandoffClock = (): RequesterHandoffClock => ({ wall: Date.now(), elapsed: performance.now() });
+
+function requesterHandoffTime(started: RequesterHandoffClock, now: RequesterHandoffClock) {
+  insist(now.wall >= started.wall && now.elapsed >= started.elapsed);
+  return Math.max(now.wall, Math.floor(started.wall + (now.elapsed - started.elapsed)));
+}
+
+async function prepareRequesterHandoff(identity: PrivateRoleIdentity, context: ReturnType<typeof requesterContext>,
+  socket: TLSSocket, challenge: RequesterChallenge, documents: z.infer<typeof requesterReadSubmission>,
+  parents: Array<AbortSignal | undefined>, admitted?: { expires: number; started: RequesterHandoffClock }) {
+  const { session, endpoint } = context;
+  const started = requesterHandoffClock();
+  const originalExpiry = admitted?.expires ?? challenge.expires;
+  const current = await withRequesterConnection(socket, session, parents, originalExpiry,
+    (abortSignal) => fresh(session, abortSignal));
+  const expires = Math.min(originalExpiry, Date.parse(current.pointer.validUntil), session.expires);
+  // Bounded cleanup cancels its own signal. The original owners must still be live.
+  return () => {
+    requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
+    insist(sessions.get(identity) === session && !session.controller.signal.aborted && parents.every((parent) => !parent?.aborted));
+    const now = requesterHandoffClock();
+    const operationTime = requesterHandoffTime(started, now);
+    const effectiveTime = admitted ? Math.max(operationTime, requesterHandoffTime(admitted.started, now)) : operationTime;
+    insist(now.wall >= Date.parse(current.verifiedAt) && operationTime < started.wall + DEADLINE && effectiveTime < expires);
+    const { request, observation } = verifyRequesterSubmission(context, challenge, documents, new Date(now.wall));
+    const effective = new Date(effectiveTime);
+    inspectCurrentDeployment(current, effective);
+    if (effectiveTime > now.wall) verifyRequesterSubmission(context, challenge, documents, effective);
+    return { request, observation, expires, started };
+  };
+}
+
+/** Same-connection requester proof and signed read scope. Receipt and release authority are established separately. */
+export function createPrivateRequesterReadIngress(identity: PrivateRoleIdentity, signal?: AbortSignal) {
+  const context = requesterContext(identity);
+  const { session, binding, endpoint } = context;
+  const challenges = new WeakMap<TLSSocket, RequesterChallenge>();
+  function challenge(socket: TLSSocket, body: Uint8Array) {
+    try {
+      stateSession(identity); requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
+      insist(!signal?.aborted && !readChallenges.has(socket));
+      const input = requesterChallengeRequest.parse(parsePrivateControl(body, 65_536));
+      const pending = { ...input, challengeId: randomUUID(), nonce: randomBytes(32).toString("base64"),
+        expires: Math.min(Date.now() + binding.policy.challengeMaxSeconds * 1000, session.expires) };
+      readChallenges.add(socket);
+      challenges.set(socket, pending);
+      return Object.freeze({ challengeId: pending.challengeId, nonce: pending.nonce, origin: endpoint.origin });
+    } catch { throw new PrivateIdentityError(); }
+  }
+  async function admit(socket: TLSSocket, body: Uint8Array, requestSignal?: AbortSignal): Promise<PrivateRequesterReadAdmission> {
+    try {
+      stateSession(identity); requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
+      const pending = challenges.get(socket);
+      insist(pending && Date.now() < pending.expires && !signal?.aborted && !requestSignal?.aborted);
+      challenges.delete(socket);
+      const documents = requesterReadSubmission.parse(parsePrivateControl(body, 65_536));
+      verifyRequesterSubmission(context, pending, documents, new Date());
+      const verifyCurrent = await prepareRequesterHandoff(identity, context, socket, pending, documents, [signal, requestSignal]);
+      const admission = Object.freeze({ requesterId: pending.requesterId, requestId: pending.requestId });
+      const { expires, started } = verifyCurrent();
+      requesterAdmissions.set(admission, { identity, socket, documents, challenge: pending, expires, started, signal, requestSignal });
+      return admission;
+    } catch { throw new PrivateIdentityError(); }
+  }
+  return Object.freeze({ origin: endpoint.origin, challenge, admit });
+}
+
+/** One-use retrieval of connection-bound read documents. This observation confers no payload or storage authority. */
+export async function consumePrivateRequesterReadAdmission(
+  identity: PrivateRoleIdentity, socket: TLSSocket, admission: PrivateRequesterReadAdmission, signal?: AbortSignal
+): Promise<{ documents: PrivateReadDocuments; request: PrivateReadRequest; observation: PrivateReadObservation }> {
+  try {
+    const owned = requesterAdmissions.get(admission);
+    insist(owned?.identity === identity && owned.socket === socket);
+    requesterAdmissions.delete(admission);
+    const context = requesterContext(identity);
+    const { documents, challenge } = owned;
+    requirePinnedLocalTlsSocket(socket, context.endpoint.tlsSpkiSha256);
+    const verifyCurrent = await prepareRequesterHandoff(identity, context, socket, challenge, documents,
+      [signal, owned.signal, owned.requestSignal], owned);
+    const { request, observation } = verifyCurrent();
+    return { documents: { request: documents.request, approval: documents.approval, delegation: documents.delegation }, request, observation };
+  } catch { throw new PrivateIdentityError(); }
+}
+
+function historicalReadKeys(binding: InstalledDeployment["binding"], purpose: "public-manifest" | "capture-receipt", at: number, now: number) {
+  insist(Number.isFinite(at) && at <= now);
+  return binding.keys.filter((key) => key.purpose === purpose && !key.revoked
+    && Date.parse(key.notBefore) <= at && at < Date.parse(key.notAfter)).map((key) => key.publicJwk);
+}
+
+interface BrokerReceiptDocuments {
+  readonly signedPublicEnvelope: Uint8Array;
+  readonly receipt: Uint8Array;
+}
+function verifiedBrokerReceipt(payload: ReturnType<typeof payloadSession>, request: PrivateReadRequest, documents: BrokerReceiptDocuments) {
+  const { binding } = payload;
+  const now = Date.now();
+  insist(controlHash(documents.receipt) === request.receiptSha256);
+  const publicEnvelope = signedPublicProvenanceSchema.parse(parseCanonical(documents.signedPublicEnvelope, PRIVATE_PROVENANCE_LIMITS.publicEnvelope, 8));
+  const publicSignedAt = Date.parse(publicEnvelope.signature.signedAt);
+  const base = privateProvenanceBinding({
+    signedPublicEnvelope: documents.signedPublicEnvelope, expected: { ...request.subject, runId: request.runId },
+    trustedPublicKeys: historicalReadKeys(binding, "public-manifest", publicSignedAt, now)
+  });
+  const wire = parseCanonical(documents.receipt, PRIVATE_PROVENANCE_LIMITS.receipt, 5) as { payload?: unknown };
+  const signedAt = Date.parse(receiptPayloadSchema.parse(wire?.payload).signedAt);
+  const receipt = verifyPrivateReceipt(documents.receipt, historicalReadKeys(binding, "capture-receipt", signedAt, now), base).payload;
+  const captured = Date.parse(receipt.capturedAt);
+  const retentionDeadline = Date.parse(receipt.retention.retainUntil);
+  const locator = receipt.storage;
+  insist(publicSignedAt <= signedAt && captured <= now && now < retentionDeadline && retentionDeadline === captured + RETENTION_MS
+    && receipt.retention.policyId === binding.policy.retentionPolicyId && receipt.retention.mode === binding.policy.mode
+    && locator.bucket === binding.aws.buckets.payload && locator.region === binding.aws.region
+    && /^payloads\/captures\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/.test(locator.key)
+    && text(locator.versionId, 1024) && locator.versionId !== "null" && !locator.versionId.includes("${")
+    && controlWire(locator).equals(controlWire(request.storage)));
+  return { base, receipt, captured, retentionDeadline };
+}
+
+async function decryptBrokerReceipt(payload: ReturnType<typeof payloadSession>, verified: ReturnType<typeof verifiedBrokerReceipt>,
+  reservation: { expires: number; revalidate: () => Promise<void> }, signal: AbortSignal) {
+  const { base, receipt, captured } = verified;
+  const { session, binding } = payload;
+  const kmsKeyArn = binding.aws.keys.clientArn;
+  const context = privateProvenanceKeyContext(base);
+  const { bytes, inspection } = await readExactPayload(payload, receipt.storage, captured, signal, reservation);
+  insist(inspection.mode === receipt.retention.mode && inspection.retainUntil === receipt.retention.retainUntil);
+  const expected = { base, kmsKeyArn, ciphertextEnvelopeSha256: receipt.ciphertextEnvelopeSha256 };
+  const envelope = parsePrivateEnvelope(bytes, expected);
+  await reservation.revalidate();
+  insist(!signal.aborted && Date.now() < reservation.expires);
+  const lease = await exchange(session, clientKeyReadPolicy(kmsKeyArn, context), signal, true);
+  const closeKms = closeResourceOnAbort(signal, () => lease.kms?.destroy());
+  const closeS3 = closeResourceOnAbort(signal, () => lease.s3.destroy());
+  let plaintext: Buffer | undefined;
+  try {
+    let deadline: number;
+    try {
+      const current = await fresh(session, signal);
+      deadline = Math.min(lease.expires, reservation.expires, Date.parse(current.pointer.validUntil));
+      await reservation.revalidate();
+      insist(lease.kms && !signal.aborted && Date.now() < deadline);
+      const result = await lease.kms.send(new DecryptCommand({
+        KeyId: kmsKeyArn, EncryptionAlgorithm: "SYMMETRIC_DEFAULT", EncryptionContext: { ...context },
+        CiphertextBlob: Buffer.from(envelope.wrappedKey, "base64")
+      }), { abortSignal: signal });
+      const returned = result.Plaintext;
+      try {
+        insist(!signal.aborted && Date.now() < deadline && result.$metadata.httpStatusCode === 200 && result.KeyId === kmsKeyArn
+          && result.EncryptionAlgorithm === "SYMMETRIC_DEFAULT" && result.CiphertextForRecipient === undefined
+          && returned instanceof Uint8Array && returned.byteLength === 32);
+        const key = Buffer.from(returned.buffer, returned.byteOffset, returned.byteLength);
+        plaintext = decryptPrivateEnvelope(bytes, expected, key);
+      } finally { if (returned instanceof Uint8Array) returned.fill(0); }
+    } finally {
+      try { closeKms(); }
+      finally { closeS3(); }
+    }
+    insist(plaintext && !signal.aborted && Date.now() < deadline);
+    const result = plaintext;
+    plaintext = undefined;
+    return result;
+  } catch { throw new PrivateIdentityError(); }
+  finally { plaintext?.fill(0); }
+}
+
+/**
+ * Private broker continuation for an already-resolved receipt/public pair. A protected receipt lookup
+ * must supply these bytes; the requester wire does not carry them or select a provider locator.
+ * The returned buffer is owned by the TLS response handler and must be cleared after delivery.
+ */
+export async function readPrivateRoleBundle(identity: PrivateRoleIdentity, socket: TLSSocket, admission: PrivateRequesterReadAdmission,
+  documents: BrokerReceiptDocuments, signal?: AbortSignal): Promise<Buffer> {
+  let pendingPlaintext: Buffer | undefined;
+  try {
+    const owned = requesterAdmissions.get(admission);
+    insist(owned?.identity === identity && owned.socket === socket);
+    const payload = payloadSession(identity, "read-broker");
+    const { session } = payload;
+    const proof = {
+      receipt: snapshotBytes(documents.receipt, PRIVATE_PROVENANCE_LIMITS.receipt),
+      signedPublicEnvelope: snapshotBytes(documents.signedPublicEnvelope, PRIVATE_PROVENANCE_LIMITS.publicEnvelope)
+    };
+    const parentSignals = [signal, owned.signal, owned.requestSignal];
+    const maximumReadTime = 120_000;
+    const started = requesterHandoffClock();
+    const ready = await withRequesterConnection(socket, session, parentSignals, owned.expires, async (abortSignal) => {
+      const scope = await consumePrivateRequesterReadAdmission(identity, socket, admission, abortSignal);
+      const verified = verifiedBrokerReceipt(payload, scope.request, proof);
+      const { approval } = verifyPrivateReadDocuments(scope.documents, scope.observation, new Date());
+      const decryptExpires = Math.min(owned.expires, verified.retentionDeadline, Date.parse(approval.expiresAt));
+      const pinned = requesterContext(identity).endpoint.tlsSpkiSha256;
+      const checkConnection = () => {
+        insist(!abortSignal.aborted && Date.now() < owned.expires);
+        requirePinnedLocalTlsSocket(socket, pinned);
+      };
+      const read = createPrivateReadCoordinator({
+        state: createPrivateRoleApprovalStore(identity, abortSignal),
+        audit: createPrivateRoleReadBrokerAudit(identity, abortSignal),
+        now: () => new Date(),
+        async observe() {
+          checkConnection();
+          await fresh(session, abortSignal);
+          checkConnection();
+          insist(Date.now() < verified.retentionDeadline);
+          return scope.observation;
+        },
+        async loadVerifiedBundle(request, revalidateReservation) {
+          checkConnection();
+          insist(controlWire(request).equals(controlWire(scope.request)));
+          return await decryptBrokerReceipt(payload, verified, { expires: decryptExpires, revalidate: revalidateReservation }, abortSignal);
+        }
+      });
+      const plaintext = await read.read(scope.documents);
+      try {
+        insist(!abortSignal.aborted);
+        pendingPlaintext = plaintext;
+        const current = await fresh(session, abortSignal);
+        const expires = Math.min(owned.expires, session.expires, verified.retentionDeadline,
+          Date.parse(current.pointer.validUntil), started.wall + maximumReadTime);
+        const assertCurrent = () => {
+          requirePinnedLocalTlsSocket(socket, pinned);
+          const now = requesterHandoffClock();
+          const effectiveTime = requesterHandoffTime(started, now);
+          insist(sessions.get(identity) === session && !session.controller.signal.aborted && parentSignals.every((parent) => !parent?.aborted)
+            && now.wall >= Date.parse(current.verifiedAt) && effectiveTime < expires);
+          inspectCurrentDeployment(current, new Date(effectiveTime));
+        };
+        insist(!abortSignal.aborted);
+        assertCurrent();
+        return { plaintext, assertCurrent };
+      } catch {
+        plaintext.fill(0);
+        throw new PrivateIdentityError();
+      }
+    }, maximumReadTime);
+    // Ownership transfers only after the bounded operation has finished its cleanup.
+    ready.assertCurrent();
+    pendingPlaintext = undefined;
+    return ready.plaintext;
+  } catch { throw new PrivateIdentityError(); }
+  finally { pendingPlaintext?.fill(0); }
 }
 
 /** Fixed TLS ingress boundary for the read-broker audit sender. HTTP framing remains a bounded caller responsibility. */
@@ -812,7 +1177,7 @@ export function createPrivateReadAuditIngress(identity: PrivateRoleIdentity, sig
   const audience = `${endpoint.origin}/audit`;
   const challenges = new WeakMap<TLSSocket, { challengeId: string; nonce: string; expires: number }>();
   function challenge(socket: TLSSocket) {
-    auditContext(identity); requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+    auditContext(identity); requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
     insist(!signal?.aborted && (challenges.get(socket)?.expires ?? 0) <= Date.now());
     const state = { challengeId: randomUUID(), nonce: randomBytes(32).toString("base64"),
       expires: Math.min(Date.now() + binding.policy.challengeMaxSeconds * 1000, session.expires) };
@@ -822,7 +1187,7 @@ export function createPrivateReadAuditIngress(identity: PrivateRoleIdentity, sig
   async function admit(socket: TLSSocket, token: string, proof: Uint8Array, body: Uint8Array,
     requestSignal?: AbortSignal): Promise<PrivateAuditAdmission> {
     try {
-      requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+      requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
       const pending = challenges.get(socket);
       insist(pending && Date.now() < pending.expires);
       challenges.delete(socket); // Spend the challenge before any await or provider observation.
@@ -845,7 +1210,7 @@ export function createPrivateReadAuditIngress(identity: PrivateRoleIdentity, sig
           await fresh(session, abortSignal);
           const expires = Math.min(pending.expires, claims.exp! * 1000, session.expires);
           insist(!abortSignal.aborted && Date.now() < expires);
-          requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+          requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
           const { submission } = verifyAuditScope(ownedBody, binding, workload.id, broker.id, keys);
           insist(Date.now() < expires);
           const admitted = Object.freeze({ eventId: submission.event.eventId });
@@ -858,7 +1223,7 @@ export function createPrivateReadAuditIngress(identity: PrivateRoleIdentity, sig
   return Object.freeze({ origin: endpoint.origin, challenge, admit });
 }
 
-function closeAuditResourceOnAbort(signal: AbortSignal, dispose: () => void): () => void {
+function closeResourceOnAbort(signal: AbortSignal, dispose: () => void): () => void {
   let closed = false;
   let cleanupFailed = false;
   const close = () => {
@@ -885,7 +1250,7 @@ export async function persistPrivateRoleAuditEvent(identity: PrivateRoleIdentity
     insist(admitted && admitted.identity === identity && Date.now() < admitted.expires);
     auditAdmissions.delete(admission); // Do not retry an ambiguous immutable write.
     const { submission, expires, socket, brokerClaims } = admitted;
-    requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+    requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
     const { eventBytes, event } = submission;
     const bucket = binding.aws.buckets.audit;
     const object = { Bucket: bucket, Key: `events/${event.eventId}.json`, ExpectedBucketOwner: binding.aws.accountId };
@@ -908,7 +1273,7 @@ export async function persistPrivateRoleAuditEvent(identity: PrivateRoleIdentity
       const retain = new Date(Date.parse(recordedAt) + binding.policy.auditDays * 86_400_000);
       const retainUntil = retain.toISOString();
       const write = await exchange(session, immutableObjectPolicy(session, bucket, object.Key, undefined, retainUntil), abortSignal);
-      const closeWrite = closeAuditResourceOnAbort(abortSignal, () => write.s3.destroy());
+      const closeWrite = closeResourceOnAbort(abortSignal, () => write.s3.destroy());
       let versionId: string;
       try {
         insist(!abortSignal.aborted);
@@ -927,14 +1292,14 @@ export async function persistPrivateRoleAuditEvent(identity: PrivateRoleIdentity
       } finally { closeWrite(); }
       await fresh(session, abortSignal);
       const read = await exchange(session, immutableObjectPolicy(session, bucket, object.Key, versionId), abortSignal);
-      const closeRead = closeAuditResourceOnAbort(abortSignal, () => read.s3.destroy());
+      const closeRead = closeResourceOnAbort(abortSignal, () => read.s3.destroy());
       try {
         insist(!abortSignal.aborted);
         const scoped = { ...session, ...read }; await pointer(scoped, abortSignal); now();
         const reference = { ...object, VersionId: versionId };
         const result = await read.s3.send(new GetObjectCommand({ ...reference, ChecksumMode: "ENABLED" }), { abortSignal });
         const body = result.Body;
-        const closeBody = closeAuditResourceOnAbort(abortSignal, () => {
+        const closeBody = closeResourceOnAbort(abortSignal, () => {
           if (body && "destroy" in body && typeof body.destroy === "function") body.destroy();
         });
         try {
@@ -957,7 +1322,7 @@ export async function persistPrivateRoleAuditEvent(identity: PrivateRoleIdentity
         await fresh(scoped, abortSignal);
       } finally { closeRead(); }
       now();
-      requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+      requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
       now();
       const evidence = Object.freeze({ eventId: event.eventId, eventSha256: controlHash(eventBytes),
         operationId: event.operationId, phase: event.phase, recordedAt, retainUntil, configEpoch: event.configEpoch,
@@ -980,7 +1345,7 @@ export async function signPrivateRoleAuditAck(identity: PrivateRoleIdentity, evi
     const { socket, brokerClaims, eventAt, expires } = stored;
     const confirm = () => {
       const time = Date.now();
-      requireAuditSocket(socket, endpoint.tlsSpkiSha256);
+      requirePinnedLocalTlsSocket(socket, endpoint.tlsSpkiSha256);
       insist(time < expires && Date.parse(eventAt) <= time && time - Date.parse(eventAt) <= binding.policy.clockSkewSeconds * 1000
         && evidence.configEpoch === binding.epoch && evidence.storage.bucket === binding.aws.buckets.audit
         && evidence.storage.key === `events/${evidence.eventId}.json` && Date.parse(evidence.recordedAt) <= time

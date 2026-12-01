@@ -134,7 +134,7 @@
       "source": "bootstrap"
     },
     "project.bootstrap.yaml": {
-      "sha256": "6db7e855a171c6e3902002284c34df545fddd0f44547739e7cfa0aa2affa6664",
+      "sha256": "0c5d8ef6680fadc5200d1e0d83de423614ebc004d872523eda091ac9d22ba7fe",
       "source": "bootstrap"
     },
     "scripts/check-detect-secrets.sh": {
@@ -154,7 +154,7 @@
       "source": "bootstrap"
     },
     "scripts/ci/run-extended-validation.sh": {
-      "sha256": "f37b6e573e2aef0029bb7f088a0bcf6432dae4440311bff935021067378b1067",
+      "sha256": "6219a50e2034086e4a69c5d166a81af9eab6d3c353b4720fa107574ee71ca125",
       "source": "bootstrap"
     },
     "scripts/ci/run-fast-checks.sh": {

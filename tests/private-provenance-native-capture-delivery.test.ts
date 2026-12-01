@@ -1,7 +1,9 @@
 import { generateKeyPairSync, type KeyObject, type X509Certificate } from "node:crypto";
 import { Socket } from "node:net";
+import { Readable } from "node:stream";
 import { TLSSocket } from "node:tls";
 import { KMSClient } from "@aws-sdk/client-kms";
+import { S3Client } from "@aws-sdk/client-s3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { controlHash, controlWire } from "../src/private-provenance-control.js";
 import {
@@ -14,6 +16,17 @@ import {
 } from "../src/private-provenance-native-contract.js";
 import { createPublicProvenance, signPublicProvenance } from "../src/provenance.js";
 import { now, payloadHarness, type Hook } from "./helpers/private-provenance-aws-fixture.js";
+
+const replayClient = vi.hoisted(() => ({ initialize: undefined as ((client: S3Client) => void) | undefined }));
+vi.mock("@aws-sdk/client-s3", async (importOriginal) => {
+  const sdk = await importOriginal<typeof import("@aws-sdk/client-s3")>();
+  return { ...sdk, S3Client: class extends sdk.S3Client {
+    constructor(...args: ConstructorParameters<typeof sdk.S3Client>) {
+      super(...args);
+      replayClient.initialize?.(this);
+    }
+  } };
+});
 
 const origin = "https://capture.invalid";
 const audience = origin + NATIVE_CAPTURE_ADMISSION_ROUTE;
@@ -135,12 +148,29 @@ async function setup(options?: { fault?: Hook; role?: "capture" | "read-broker";
     controller, prSigner, body, producerRequest, assertConfigOnly, setFault };
 }
 
+async function hostedProducerIntake() {
+  const s = await setup();
+  const receiver = s.factory();
+  const controller = s.socket();
+  const delivery = await receiver.receive(controller, await s.token(audience), s.proof(receiver.challenge(controller)), s.body);
+  await receiver.acknowledge(controller, delivery);
+  controller.destroy();
+  const ingress = createPrivateNativeCaptureIngressFromDelivery(s.identity, delivery);
+  const producer = s.socket();
+  const request = new AbortController();
+  const challenge = ingress.challenge(producer, controlWire({ producerId: "producer", requestId: "submission-1" }));
+  const intake = await ingress.admit(producer, s.producerRequest(challenge), request.signal);
+  s.assertConfigOnly();
+  return { s, ingress, producer, intake, request };
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(now);
 });
 
 afterEach(() => {
+  replayClient.initialize = undefined;
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -474,6 +504,232 @@ describe("fixed native capture admission delivery", () => {
     s.assertConfigOnly();
   });
 
+  it.each(["live", "request cancelled", "reservation cancelled", "producer socket closed", "changed pointer",
+    "controller completed", "capture completed", "uncertain first write", "aborted first write"] as const)(
+    "keeps the original hosted reservation one use when %s", async (outcome) => {
+      const { s, ingress, producer, intake, request } = await hostedProducerIntake();
+      const reservation = new AbortController();
+      const replay = ingress.readReplayIntent(producer, intake);
+      const { accountId, region, buckets, keys, roles } = s.h.installed.binding.aws;
+      const admissionKey = `capture-replay/v1/native/admission/${replay.admission.replaySha256}.json`;
+      const submissionKey = `capture-replay/v1/native/submission/${replay.submission.replaySha256}.json`;
+      const stored = new Map<string, { bytes: Buffer; version: string }>();
+      const stateCalls = () => s.h.s3Calls.filter(({ input }) => input.Bucket === buckets.state);
+      const observations = () => [s.h.fetchCalls.length, s.h.stsCalls.length, s.h.s3Calls.length];
+
+      let enterFirstWrite!: () => void;
+      const firstWrite = new Promise<void>((resolve) => { enterFirstWrite = resolve; });
+      let releaseFirstWrite!: () => void;
+      const continueWriting = new Promise<void>((resolve) => { releaseFirstWrite = resolve; });
+      let firstWriteLeaseClosed = false;
+      let firstWriteReturned = false;
+      let firstReadbackClosed = false;
+      const changedPhase = outcome === "controller completed" ? "peer-current"
+        : outcome === "capture completed" ? "current" : outcome === "changed pointer" ? "config" : undefined;
+      let observedChange = false;
+      s.setFault(async (phase, value, command) => {
+        if (firstReadbackClosed && phase === changedPhase) {
+          observedChange = true;
+          if (phase !== "config") return { ...value, status: "completed", conclusion: "success" };
+        }
+        if (phase !== "put" && phase !== "get") return;
+        const { Bucket, Key, Body, IfNoneMatch, VersionId, ExpectedBucketOwner } = command.input;
+        expect(Bucket).toBe(buckets.state);
+        expect(ExpectedBucketOwner).toBe(accountId);
+        const lease = vi.mocked(S3Client.prototype.send).mock.contexts.at(-1);
+        if (!(lease instanceof S3Client)) throw new Error("Missing fabricated S3 lease.");
+        if (phase === "put") {
+          expect(IfNoneMatch).toBe("*");
+          expect(stored.has(Key)).toBe(false);
+          stored.set(Key, { bytes: Buffer.from(Body), version: `marker-${stored.size + 1}` });
+          if (Key === admissionKey) {
+            if (outcome === "aborted first write") {
+              const destroy = lease.destroy.bind(lease);
+              vi.spyOn(lease, "destroy").mockImplementationOnce(() => {
+                firstWriteLeaseClosed = true;
+                destroy();
+              });
+            }
+            enterFirstWrite();
+            await continueWriting;
+            firstWriteReturned = true;
+            if (outcome === "uncertain first write") throw new Error("Fabricated lost write response.");
+          }
+        }
+        const marker = stored.get(Key);
+        if (!marker) throw new Error("Missing fabricated marker.");
+        const metadata = { ...s.h.common(marker.bytes), VersionId: marker.version };
+        if (phase === "put") return metadata;
+        expect(VersionId).toBe(marker.version);
+        if (Key === admissionKey) {
+          const destroy = lease.destroy.bind(lease);
+          vi.spyOn(lease, "destroy").mockImplementationOnce(() => {
+            destroy();
+            firstReadbackClosed = true;
+            if (outcome === "request cancelled") request.abort();
+            if (outcome === "reservation cancelled") reservation.abort();
+            if (outcome === "producer socket closed") producer.destroy();
+            if (outcome === "changed pointer") s.h.setPointer({ ...s.h.f.pointer(), validUntil: at(180) });
+          });
+        }
+        return { ...metadata, ContentType: "application/json", ContentLength: marker.bytes.length, Body: Readable.from([marker.bytes]) };
+      });
+
+      const before = observations();
+      await expect(ingress.reserveReplay(s.socket(), intake)).rejects.toBeInstanceOf(PrivateIdentityError);
+      await expect(ingress.reserveReplay(producer, { ...intake })).rejects.toBeInstanceOf(PrivateIdentityError);
+      expect(observations()).toEqual(before);
+
+      const attempt = ingress.reserveReplay(producer, intake, reservation.signal);
+      // Surface a premature failure if the first reservation never reaches the paused write.
+      const firstEvent = await Promise.race([firstWrite.then(() => "write"), attempt.then(() => "returned", () => "denied")]);
+      try {
+        expect(firstEvent).toBe("write");
+        const inFlight = observations();
+        await expect(ingress.reserveReplay(producer, intake)).rejects.toBeInstanceOf(PrivateIdentityError);
+        expect(observations()).toEqual(inFlight);
+        if (outcome === "aborted first write") {
+          reservation.abort();
+          await expect(attempt).rejects.toBeInstanceOf(PrivateIdentityError);
+          expect(firstWriteLeaseClosed).toBe(true);
+          expect(firstWriteReturned).toBe(false);
+          expect([...stored.keys()]).toEqual([admissionKey]);
+        }
+      } finally {
+        releaseFirstWrite();
+      }
+
+      const effects = [["PutObjectCommand", admissionKey, undefined]];
+      const readbackExpected = outcome !== "uncertain first write" && outcome !== "aborted first write";
+      if (readbackExpected) effects.push(["GetObjectCommand", admissionKey, "marker-1"]);
+      if (outcome === "live") {
+        const receipt = await attempt;
+        expect(Reflect.ownKeys(receipt)).toEqual([]);
+        expect(Object.isFrozen(receipt)).toBe(true);
+        effects.push(["PutObjectCommand", submissionKey, undefined], ["GetObjectCommand", submissionKey, "marker-2"]);
+        expect([...stored.keys()]).toEqual([admissionKey, submissionKey]);
+        expect(stored.get(admissionKey)?.bytes).toEqual(stored.get(submissionKey)?.bytes);
+      } else {
+        await expect(attempt).rejects.toBeInstanceOf(PrivateIdentityError);
+        expect([...stored.keys()]).toEqual([admissionKey]);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(firstWriteReturned).toBe(true);
+      expect(firstReadbackClosed).toBe(readbackExpected);
+      expect(observedChange).toBe(changedPhase !== undefined);
+      const after = observations();
+      await expect(ingress.reserveReplay(producer, intake)).rejects.toBeInstanceOf(PrivateIdentityError);
+      expect(observations()).toEqual(after);
+
+      const calls = stateCalls();
+      expect(calls.map(({ kind, input }) => [kind, input.Key, input.VersionId])).toEqual(effects);
+      const stateLeases = s.h.stsCalls.slice(1);
+      expect(stateLeases).toHaveLength(calls.length);
+      expect(s.h.s3Calls.every(({ kind, input }) => input.Bucket === buckets.state
+        || (kind === "GetObjectCommand" && input.Bucket === buckets.config))).toBe(true);
+      expect(KMSClient.prototype.send).not.toHaveBeenCalled();
+      for (const [index, { input, config }] of calls.entries()) {
+        const lease = stateLeases[index];
+        expect(lease.input.RoleArn).toBe(roles.find(({ purpose }) => purpose === "capture")?.arn);
+        expect(await lease.config.maxAttempts()).toBe(1);
+        expect(await lease.config.region()).toBe(region);
+        expect(await config.maxAttempts()).toBe(1);
+        expect(await config.region()).toBe(region);
+        expect(config.followRegionRedirects).toBe(false);
+        expect((await config.credentials()).accessKeyId).toBe(`fabricated-access-${index + 2}`);
+        const objectArn = `arn:aws:s3:::${buckets.state}/${input.Key}`;
+        const objectGrant = input.VersionId === undefined ? { Action: "s3:PutObject", Condition: { StringEquals: {
+          "s3:if-none-match": "*", "s3:x-amz-server-side-encryption": "aws:kms",
+          "s3:x-amz-server-side-encryption-aws-kms-key-id": keys.serviceArn
+        } } } : { Action: "s3:GetObjectVersion", Condition: { StringEquals: { "s3:VersionId": input.VersionId } } };
+        expect(JSON.parse(lease.input.Policy)).toEqual({ Version: "2012-10-17", Statement: [
+          { Effect: "Allow", Resource: objectArn, ...objectGrant },
+          { Effect: "Allow", Action: input.VersionId === undefined ? "kms:GenerateDataKey" : "kms:Decrypt",
+            Resource: keys.serviceArn, Condition: { StringEquals: { "kms:ViaService": `s3.${region}.amazonaws.com`,
+              "kms:CallerAccount": accountId, "kms:EncryptionContext:aws:s3:arn": objectArn } } }
+        ] });
+      }
+    }
+  );
+
+  it("spends the replay attempt even if the original connection fails its first liveness check", async () => {
+    const { s, ingress, producer, intake } = await hostedProducerIntake();
+    const protocol = vi.spyOn(producer, "getProtocol").mockReturnValueOnce("TLSv1.1");
+    try {
+      await expect(ingress.reserveReplay(producer, intake)).rejects.toThrow(PrivateIdentityError);
+    } finally { protocol.mockRestore(); }
+    await expect(ingress.reserveReplay(producer, intake)).rejects.toThrow(PrivateIdentityError);
+    s.assertConfigOnly();
+  });
+
+  it("rechecks the original pointer after SDK configuration resolves before the first replay write", async () => {
+    const { s, ingress, producer, intake } = await hostedProducerIntake();
+    let sdkRead = false;
+    let observedChange = false;
+    s.setFault((phase) => {
+      if (sdkRead && phase === "config") observedChange = true;
+    });
+    replayClient.initialize = (client) => {
+      const maxAttempts = client.config.maxAttempts;
+      vi.spyOn(client.config, "maxAttempts").mockImplementationOnce(async () => {
+        const value = await maxAttempts();
+        s.h.setPointer({ ...s.h.f.pointer(), validUntil: at(180) });
+        sdkRead = true;
+        return value;
+      });
+    };
+
+    await expect(ingress.reserveReplay(producer, intake)).rejects.toBeInstanceOf(PrivateIdentityError);
+    expect(sdkRead).toBe(true);
+    expect(observedChange).toBe(true);
+    expect(s.h.stsCalls).toHaveLength(2);
+    expect(s.h.s3Calls.every(({ kind, input }) => kind === "GetObjectCommand" && input.Bucket === "fabricated-config")).toBe(true);
+    expect(KMSClient.prototype.send).not.toHaveBeenCalled();
+  });
+
+  it.each(["discarded intake", "changed pointer"] as const)(
+    "denies the first replay lease after %s while STS is pending", async (outcome) => {
+      const { s, ingress, producer, intake } = await hostedProducerIntake();
+      let enterLease!: () => void;
+      const leaseEntered = new Promise<void>((resolve) => { enterLease = resolve; });
+      let releaseLease!: () => void;
+      const lateLease = new Promise<void>((resolve) => { releaseLease = resolve; });
+      let changed = false;
+      let observedChange = false;
+      s.setFault(async (phase, value) => {
+        if (changed && phase === "config") observedChange = true;
+        if (phase === "sts") {
+          enterLease();
+          await lateLease;
+          return value;
+        }
+      });
+
+      const attempt = ingress.reserveReplay(producer, intake);
+      try {
+        const firstEvent = await Promise.race([leaseEntered.then(() => "entered"), attempt.then(() => "returned", () => "denied")]);
+        expect(firstEvent).toBe("entered");
+        if (outcome === "discarded intake") ingress.discard(producer, intake);
+        else {
+          s.h.setPointer({ ...s.h.f.pointer(), validUntil: at(180) });
+          changed = true;
+        }
+      } finally {
+        releaseLease();
+      }
+      await expect(attempt).rejects.toBeInstanceOf(PrivateIdentityError);
+      // Drain the fabricated late lease completion before checking it caused no storage effects.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(observedChange).toBe(changed);
+      const beforeRetry = [s.h.fetchCalls.length, s.h.stsCalls.length, s.h.s3Calls.length];
+      await expect(ingress.reserveReplay(producer, intake)).rejects.toBeInstanceOf(PrivateIdentityError);
+      expect([s.h.fetchCalls.length, s.h.stsCalls.length, s.h.s3Calls.length]).toEqual(beforeRetry);
+      expect(s.h.stsCalls).toHaveLength(2);
+      expect(s.h.s3Calls.every(({ kind, input }) => kind === "GetObjectCommand" && input.Bucket === "fabricated-config")).toBe(true);
+      expect(KMSClient.prototype.send).not.toHaveBeenCalled();
+    }
+  );
+
   it("keeps the two verified replay identities independent of changed content or the other identity", async () => {
     const replay = async (admissionId: string, requestId: string, passed: number) => {
       const s = await setup();
@@ -536,6 +792,7 @@ describe("fixed native capture admission delivery", () => {
     const challenge = ingress.challenge(producer, controlWire({ producerId: "producer", requestId: "submission-1" }));
     const intake = await ingress.admit(producer, s.producerRequest(challenge));
     expect(() => ingress.readReplayIntent(producer, intake)).toThrow(PrivateIdentityError);
+    expect("reserveReplay" in ingress).toBe(false);
     ingress.discard(producer, intake);
     s.assertConfigOnly();
   });
@@ -682,4 +939,136 @@ describe("fixed native capture admission delivery", () => {
     expect(s.factory).toThrow(PrivateIdentityError);
     s.assertConfigOnly();
   });
+});
+
+import { IncomingMessage, ServerResponse, type RequestListener } from "node:http";
+import { createPrivateNativeCaptureAdmissionRequestListener } from "../src/private-provenance-native-signing-http.js";
+const NATIVE_CAPTURE_ADMISSION_CHALLENGE_ROUTE = "/native-admission/challenge";
+type Headers = Record<string, string | string[] | undefined>;
+interface Request {
+  url?: string;
+  method?: string;
+  version?: string;
+  body?: Buffer;
+  headers?: Headers;
+  trailers?: string[];
+  beforeBody?: () => void;
+  simulatedFinish?: "automatic" | "manual";
+}
+
+function dispatch(listener: RequestListener, peer: Socket, options: Request = {}) {
+  const request = new IncomingMessage(peer);
+  const response = new ServerResponse(request);
+  const body = options.body ?? Buffer.alloc(0);
+  const headers: Headers = { host: "capture.invalid", "content-length": String(body.length), ...options.headers };
+  request.headersDistinct = Object.fromEntries(Object.entries(headers).flatMap(([name, value]) =>
+    value === undefined ? [] : [[name, typeof value === "string" ? [value] : value]]));
+  request.rawTrailers = options.trailers ?? [];
+  request.url = options.url ?? "/challenge";
+  request.method = options.method ?? "POST";
+  request.httpVersion = options.version ?? "1.1";
+  const write = vi.spyOn(response, "writeHead");
+  const originalEnd = response.end.bind(response);
+  let responseFinished = false;
+  if (options.simulatedFinish) vi.spyOn(response, "writableFinished", "get").mockImplementation(() => responseFinished);
+  const finishResponse = () => {
+    responseFinished = true;
+    response.emit("finish");
+  };
+  let finish!: (reply: { status: number; headers: object; body: Buffer }) => void;
+  const reply = new Promise<Parameters<typeof finish>[0]>((resolve) => { finish = resolve; });
+  const end = vi.spyOn(response, "end").mockImplementation(((chunk: Buffer) => {
+    const value = originalEnd(chunk);
+    if (options.simulatedFinish === "automatic") finishResponse();
+    finish({ status: response.statusCode, headers: write.mock.calls[0]?.[1] as object, body: Buffer.from(chunk) });
+    return value;
+  }) as typeof response.end);
+  listener(request, response);
+  options.beforeBody?.();
+  request.complete = true;
+  if (body.length) request.push(body);
+  request.push(null);
+  return { response, end, reply, finishResponse };
+}
+
+
+
+it("reserves both replay markers only after an acknowledged controller handoff and independent producer admission", async () => {
+  const fixture = await setup();
+  const controllerSocket = fixture.socket();
+  const onDelivery = vi.fn((_handle: import("../src/private-provenance-identity.js").PrivateNativeCaptureDelivery) => undefined);
+  const listener = createPrivateNativeCaptureAdmissionRequestListener(fixture.identity, onDelivery);
+  const { accountId, buckets, keys } = fixture.h.installed.binding.aws;
+  const stateCalls = () => fixture.h.s3Calls.filter(({ input }) => input.Bucket === buckets.state);
+  const challenge = await dispatch(listener, controllerSocket, { url: NATIVE_CAPTURE_ADMISSION_CHALLENGE_ROUTE }).reply;
+  expect(challenge.status).toBe(200);
+  const controllerProof = fixture.proof(JSON.parse(challenge.body.toString()));
+  const requested = dispatch(listener, controllerSocket, { url: NATIVE_CAPTURE_ADMISSION_ROUTE, body: fixture.body, simulatedFinish: "manual",
+    headers: { authorization: "Bearer " + await fixture.token(audience),
+      "x-bootstrap-workload-proof": controllerProof.toString("base64"), "content-type": "application/json" } });
+  expect(await requested.reply).toMatchObject({ status: 200, body: controlWire({
+    admissionSha256: controlHash(fixture.admissionBytes), publicEnvelopeSha256: controlHash(fixture.envelope), bodySha256: controlHash(fixture.body)
+  }) });
+  expect(onDelivery).not.toHaveBeenCalled();
+  expect(stateCalls()).toEqual([]);
+  requested.finishResponse();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(onDelivery).toHaveBeenCalledTimes(1);
+  const delivery = onDelivery.mock.calls[0]![0];
+  expect(Reflect.ownKeys(delivery)).toEqual([]);
+  const producerIngress = createPrivateNativeCaptureIngressFromDelivery(fixture.identity, delivery);
+  controllerSocket.destroy();
+
+  const ids = { producerId: "producer", requestId: "submission-1" };
+  const badSocket = fixture.socket();
+  const wrong = fixture.producerRequest(producerIngress.challenge(badSocket, controlWire(ids)), fixture.controller.transportKeyFingerprint!);
+  await expect(producerIngress.admit(badSocket, wrong)).rejects.toBeInstanceOf(PrivateIdentityError);
+
+  const producerSocket = fixture.socket();
+  expect(producerSocket).not.toBe(controllerSocket);
+  const signed = fixture.producerRequest(producerIngress.challenge(producerSocket, controlWire(ids)));
+  const intake = await producerIngress.admit(producerSocket, signed);
+  expect(stateCalls()).toEqual([]);
+
+  const stored = new Map<string, { version: string; bytes: Buffer }>();
+  fixture.setFault((phase, _value, command) => {
+    if (phase !== "put" && phase !== "get") return;
+    const { Bucket, Key, Body, IfNoneMatch, VersionId, ExpectedBucketOwner } = command.input;
+    expect(Bucket).toBe(buckets.state);
+    expect(ExpectedBucketOwner).toBe(accountId);
+    if (phase === "put") {
+      expect(IfNoneMatch).toBe("*");
+      expect(stored.has(Key)).toBe(false);
+      expect(command.input.ServerSideEncryption).toBe("aws:kms");
+      expect(command.input.SSEKMSKeyId).toBe(keys.serviceArn);
+      const bytes = Buffer.from(Body);
+      const version = "joined-marker-" + (stored.size + 1);
+      stored.set(Key, { version, bytes });
+      return { ...fixture.h.common(bytes), VersionId: version };
+    }
+    const marker = stored.get(Key);
+    if (!marker) throw new Error("Requested fabricated marker is missing");
+    expect(VersionId).toBe(marker.version);
+    return { ...fixture.h.common(marker.bytes), VersionId: marker.version,
+      ContentType: "application/json", ContentLength: marker.bytes.length, Body: Readable.from([marker.bytes]) };
+  });
+
+  const reservation = await producerIngress.reserveReplay(producerSocket, intake);
+  expect(Object.isFrozen(reservation)).toBe(true);
+  expect(Reflect.ownKeys(reservation)).toEqual([]);
+  const admissionHash = controlHash(controlWire({ domain: NATIVE_ADMISSION, admissionId: fixture.admission.admissionId }));
+  const submissionHash = controlHash(controlWire({ domain: NATIVE_ADMISSION, ...ids }));
+  const admissionKey = "capture-replay/v1/native/admission/" + admissionHash + ".json";
+  const submissionKey = "capture-replay/v1/native/submission/" + submissionHash + ".json";
+  expect([...stored.keys()]).toEqual([admissionKey, submissionKey]);
+  expect(stateCalls().map(({ kind, input }) => [kind, input.Key, input.IfNoneMatch, input.VersionId])).toEqual([
+    ["PutObjectCommand", admissionKey, "*", undefined], ["GetObjectCommand", admissionKey, undefined, "joined-marker-1"],
+    ["PutObjectCommand", submissionKey, "*", undefined], ["GetObjectCommand", submissionKey, undefined, "joined-marker-2"]
+  ]);
+  const first = stored.get(admissionKey)!.bytes;
+  expect(first).toEqual(stored.get(submissionKey)!.bytes);
+  expect(JSON.parse(first.toString())).toMatchObject({ admissionReplaySha256: admissionHash, submissionReplaySha256: submissionHash,
+    admissionSha256: controlHash(fixture.admissionBytes), submissionSha256: controlHash(signed.submission) });
+  await expect(producerIngress.reserveReplay(producerSocket, intake)).rejects.toBeInstanceOf(PrivateIdentityError);
+  expect(stateCalls()).toHaveLength(4);
 });

@@ -6,4 +6,4 @@ The producer signs its submission and proves ownership of its separate transport
 
 Only the authenticated delivery path can return replay identifiers from an owned intake, one for the admission and one for the producer request. The capture worker can inspect them while it owns the intake on the original producer connection. Cancellation, connection close, expiry or explicit discard clears the evidence buffer. An in-process diagnostic intake can validate a signed source but cannot hand off replay identifiers.
 
-Durable replay reservations and verification against the admitted category policy must precede encryption and storage. The worker interface in this change returns the verified replay identities for that next step.
+The pinned HTTPS listener accepts controller delivery. On the original producer connection, the worker can reserve each replay identifier with a conditional write and verify the returned object version. It can attempt this reservation once. A duplicate, partial write or uncertain result requires reconciliation. The worker must still verify the admitted category policy before encryption and payload storage.

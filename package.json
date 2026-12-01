@@ -20,19 +20,19 @@
     "check": "npm run typecheck && npm run test"
   },
   "dependencies": {
-    "@aws-sdk/client-kms": "3.1169.0",
-    "@aws-sdk/client-s3": "3.1169.0",
-    "@aws-sdk/client-sts": "3.1169.0",
+    "@aws-sdk/client-kms": "3.1179.0",
+    "@aws-sdk/client-s3": "3.1179.0",
+    "@aws-sdk/client-sts": "3.1179.0",
     "commander": "^14.0.2",
     "commonmark": "0.31.2",
-    "jose": "6.2.17",
+    "jose": "6.2.18",
     "spdx-license-list": "6.12.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/commonmark": "0.27.10",
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.4",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vitest": "4.1.12"

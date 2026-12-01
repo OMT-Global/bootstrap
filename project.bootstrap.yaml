@@ -700,27 +700,27 @@ license:
       notice: |-
         The following locked AWS SDK and Smithy runtime components share Apache-2.0 terms. Exact package sources and packaged-license identities are listed separately; the common terms are reproduced once.
 
-        - @aws-sdk/checksums@3.1002.5 — https://registry.npmjs.org/@aws-sdk/checksums/-/checksums-3.1002.5.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/client-kms@3.1169.0 — https://registry.npmjs.org/@aws-sdk/client-kms/-/client-kms-3.1169.0.tgz; LICENSE SHA-256 e345c2ee7df4446e739de7b91535f0c10ddcd909b9753889e943ee637b05db8c Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/client-s3@3.1169.0 — https://registry.npmjs.org/@aws-sdk/client-s3/-/client-s3-3.1169.0.tgz; LICENSE SHA-256 e345c2ee7df4446e739de7b91535f0c10ddcd909b9753889e943ee637b05db8c Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/client-sts@3.1169.0 — https://registry.npmjs.org/@aws-sdk/client-sts/-/client-sts-3.1169.0.tgz; LICENSE SHA-256 e345c2ee7df4446e739de7b91535f0c10ddcd909b9753889e943ee637b05db8c Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/core@3.981.0 — https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.0.tgz; LICENSE SHA-256 edea91454b811f127fbdea3d86f378f6719bd372ed440abf82b232f6fca06c3d Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/credential-provider-env@3.972.84 — https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.84.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/credential-provider-http@3.972.86 — https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.86.tgz; package.json declares Apache-2.0; no LICENSE file in published package
-        - @aws-sdk/credential-provider-ini@3.973.30 — https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.30.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/credential-provider-login@3.972.92 — https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.92.tgz; package.json declares Apache-2.0; no LICENSE file in published package
-        - @aws-sdk/credential-provider-node@3.972.97 — https://registry.npmjs.org/@aws-sdk/credential-provider-node/-/credential-provider-node-3.972.97.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/credential-provider-process@3.972.84 — https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.84.tgz; LICENSE SHA-256 2ef1e48ea743d9c82313e6887858f7c1feaddd636f5a3f43926aab0143e67ebd Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/credential-provider-sso@3.973.28 — https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.28.tgz; LICENSE SHA-256 2ef1e48ea743d9c82313e6887858f7c1feaddd636f5a3f43926aab0143e67ebd Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/credential-provider-web-identity@3.972.90 — https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.90.tgz; LICENSE SHA-256 2ef1e48ea743d9c82313e6887858f7c1feaddd636f5a3f43926aab0143e67ebd Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/middleware-sdk-s3@3.972.89 — https://registry.npmjs.org/@aws-sdk/middleware-sdk-s3/-/middleware-sdk-s3-3.972.89.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/nested-clients@3.998.3 — https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.3.tgz; package.json declares Apache-2.0; no LICENSE file in published package
+        - @aws-sdk/checksums@3.1002.7 — https://registry.npmjs.org/@aws-sdk/checksums/-/checksums-3.1002.7.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/client-kms@3.1179.0 — https://registry.npmjs.org/@aws-sdk/client-kms/-/client-kms-3.1179.0.tgz; LICENSE SHA-256 e345c2ee7df4446e739de7b91535f0c10ddcd909b9753889e943ee637b05db8c Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/client-s3@3.1179.0 — https://registry.npmjs.org/@aws-sdk/client-s3/-/client-s3-3.1179.0.tgz; LICENSE SHA-256 e345c2ee7df4446e739de7b91535f0c10ddcd909b9753889e943ee637b05db8c Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/client-sts@3.1179.0 — https://registry.npmjs.org/@aws-sdk/client-sts/-/client-sts-3.1179.0.tgz; LICENSE SHA-256 e345c2ee7df4446e739de7b91535f0c10ddcd909b9753889e943ee637b05db8c Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/core@3.981.2 — https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.2.tgz; LICENSE SHA-256 edea91454b811f127fbdea3d86f378f6719bd372ed440abf82b232f6fca06c3d Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/credential-provider-env@3.972.86 — https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.86.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/credential-provider-http@3.972.88 — https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.88.tgz; package.json declares Apache-2.0; no LICENSE file in published package
+        - @aws-sdk/credential-provider-ini@3.973.32 — https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.32.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/credential-provider-login@3.972.94 — https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.94.tgz; package.json declares Apache-2.0; no LICENSE file in published package
+        - @aws-sdk/credential-provider-node@3.972.99 — https://registry.npmjs.org/@aws-sdk/credential-provider-node/-/credential-provider-node-3.972.99.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/credential-provider-process@3.972.86 — https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.86.tgz; LICENSE SHA-256 2ef1e48ea743d9c82313e6887858f7c1feaddd636f5a3f43926aab0143e67ebd Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/credential-provider-sso@3.973.30 — https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.30.tgz; LICENSE SHA-256 2ef1e48ea743d9c82313e6887858f7c1feaddd636f5a3f43926aab0143e67ebd Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/credential-provider-web-identity@3.972.92 — https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.92.tgz; LICENSE SHA-256 2ef1e48ea743d9c82313e6887858f7c1feaddd636f5a3f43926aab0143e67ebd Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/middleware-sdk-s3@3.972.92 — https://registry.npmjs.org/@aws-sdk/middleware-sdk-s3/-/middleware-sdk-s3-3.972.92.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/nested-clients@3.998.5 — https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.5.tgz; package.json declares Apache-2.0; no LICENSE file in published package
         - @aws-sdk/signature-v4-multi-region@3.996.52 — https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
-        - @aws-sdk/token-providers@3.1166.0 — https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1166.0.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @aws-sdk/token-providers@3.1177.0 — https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1177.0.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
         - @aws-sdk/types@3.975.1 — https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
         - @aws-sdk/xml-builder@3.972.43 — https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
         - @aws/lambda-invoke-store@0.3.0 — https://registry.npmjs.org/@aws/lambda-invoke-store/-/lambda-invoke-store-0.3.0.tgz; LICENSE SHA-256 09e8a9bcec8067104652c168685ab0931e7868f9c8284b66f5ae6edae5f1130b
-        - @smithy/core@3.40.0 — https://registry.npmjs.org/@smithy/core/-/core-3.40.0.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+        - @smithy/core@3.41.1 — https://registry.npmjs.org/@smithy/core/-/core-3.41.1.tgz; LICENSE SHA-256 07364a5f7d0177a59a05a0002187431f8f899320983c0dc049d72df015e8064c Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
         - @smithy/credential-provider-imds@4.5.2 — https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
         - @smithy/fetch-http-handler@5.8.1 — https://registry.npmjs.org/@smithy/fetch-http-handler/-/fetch-http-handler-5.8.1.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
         - @smithy/node-http-handler@4.14.2 — https://registry.npmjs.org/@smithy/node-http-handler/-/node-http-handler-4.14.2.tgz; LICENSE SHA-256 d82ceb8cbd004a2d4834085c557d55459f528e30268d95159ee1e4030a693a6e Copyright 2018-2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -1011,10 +1011,10 @@ license:
         programs and associated documentation files created by the
 
         Original Author, when distributed with the Software.
-    - name: jose@6.2.17
+    - name: jose@6.2.18
       kind: dependency
       license: MIT
-      source: https://registry.npmjs.org/jose/-/jose-6.2.17.tgz
+      source: https://registry.npmjs.org/jose/-/jose-6.2.18.tgz
       notice: >-
         Source: node_modules/jose/LICENSE.md; SHA-256
         8078b0829d6c3e9ecde2f003e1966e4cad3efc6e7a640efbab0313cc166b1af1
@@ -1086,13 +1086,14 @@ license:
 
         PERFORMANCE OF THIS SOFTWARE.
   thirdPartyNoticesTransition:
-    fromSha256: 6c2faffffaaad878a7c292b741eab252f7deb5365880e7bcf3f6a513e6291997
-    toSha256: d735cf72ac4fcc9572b3c92e3940e5b3f12e26dbb46f6cfa2a81accf137ae40f
-    approvedBy: jmcte (owner confirmation in Bootstrap task, 2026-11-19)
-    issue: https://github.com/OMT-Global/bootstrap/issues/161
-    reconciliation: Add the exact pinned AWS KMS package to the existing AWS SDK and Smithy Apache-2.0
-      inventory with the approved source URL, packaged license hash, and copyright. Preserve the
-      existing inventory entries and the MIT license bytes.
+    fromSha256: d735cf72ac4fcc9572b3c92e3940e5b3f12e26dbb46f6cfa2a81accf137ae40f
+    toSha256: fa4515cac3b1d62e8714e333122e1ee3392bad3d4735a5632b4d9a35f2f24a1e
+    approvedBy: jmcte (owner confirmation in Bootstrap task, 2026-12-01)
+    issue: https://github.com/OMT-Global/bootstrap/pull/304
+    reconciliation: Update versions and registry sources for the 18 changed runtime packages. All 36
+      before and after registry archives matched their lockfile integrity. Each pair retained
+      identical license declarations and packaged legal files. The first-party MIT license is
+      byte-identical.
   transition:
     from:
       mode: existing-unclassified

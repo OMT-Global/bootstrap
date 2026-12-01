@@ -299,8 +299,13 @@ describe("anonymous public fleet discovery", () => {
     expect(JSON.stringify(result)).not.toContain("untrusted transport body");
   });
 
-  it.each([403, 429])("reports rate limits without retries, status%s", async (status) => {
-    const fixture = new Fixture(); fixture.change = () => ({ value: {}, status, headers: { "x-ratelimit-remaining": "0" } });
+  it.each([
+    ["primary", 403, [["x-ratelimit-remaining", "0"]]],
+    ["secondary", 403, [["retry-after", "60"]]],
+    ["429", 429, []]
+  ] as const)("reports %s rate limits during organization listing without retrying", async (_profile, status, headers) => {
+    const fixture = new Fixture();
+    fixture.change = () => ({ value: { message: "fabricated provider detail" }, status, headers: Object.fromEntries(headers) });
     expect(await discoverPublicManifests("acme")).toMatchObject({ status: "incomplete", failure: { code: "rate-limit", httpStatus: status } });
     expect(fixture.calls).toHaveLength(1);
   });

@@ -25,6 +25,16 @@ Explicit publish mode operates on exactly one selected numeric public repository
 
 The implementation must have concrete fixed production adapters. Test adapters are available only in tests through module substitution or an internal constructor absent from CLI/package exports; neither arbitrary callback producers nor JSON pass flags become production authority.
 
+### Governed public reads
+
+The owner approved source implementation and fabricated tests for the independently reviewed scoped public-read broker design with SHA-256 `8047db260ac3aea6200277239527e99f773d2f7acbb37353a5469fdc2ffda36f`. Both command profiles keep dry-run and evidence output free of caller-supplied credentials and write grants. Ordinary launches use anonymous reads. A trusted launcher can supply an already connected local broker channel after verifying the selected controller build and protected enrollment. The runtime entry uses the same dry-run and pilot evidence consumers and releases their output after broker cleanup.
+
+The dedicated read App acquires exact one-repository read grants inside its process. The bootstrap controller manifest is the only initial object scope. Complete organization enumeration stays anonymous before and after per-repository inspection. Typed repository requests use signed enrollment, pre- and post-read public identity checks, exact evidence locators, and bounded request accounting. Authorization failures produce incomplete evidence. The legacy inventory transport and separately scoped publication App keep their established contracts.
+
+Pull, attempt-job and check-run inputs that participate in existing whole-response digests use a fixed pair of observations in the broker launch profile. The scoped projection agrees with the public projection before the existing anonymous public value can enter the unchanged digest. This retains a shared anonymous request budget for those exact reads and complete listing. Qualification measures both the anonymous budget and the App installation budget including lease issuance, scope readback, and identity checks. A visibility race can deliver unverified bytes inside the broker before its check discards them. Such a race provides no caller evidence.
+
+Provisioning the read App, installing it, supplying credentials or launching the live broker requires separately authorized operations.
+
 ## 2. Required order and owned results
 
 ```text
@@ -153,7 +163,7 @@ Use one end-to-end fabricated-provider test harness around the production parser
 
 Required cases:
 
-1. Default invocation emits human and JSON plans with zero signer/reviewer/token/write calls; unsupported/malformed input is explicit and nonzero.
+1. Default invocation emits human and JSON plans with zero caller credential acquisition, candidate signing, reviewer or write calls; unsupported/malformed input is explicit and nonzero.
 2. Happy publish path produces exactly one reviewed signed candidate, one absent-ref push and one correct PR; no legacy generic reconcile route runs.
 3. Wrong/copied/stale handles, mismatched base/tree/plan/policy/key, hook/check failures, changed source and incomplete cleanup never reach publication.
 4. Native exit zero with missing/malformed/truncated/stale report, actionable findings, changed helper/workspace, self-review, or cancellation cannot produce `ReviewedCandidate`. Unknown model family is disclosed, not silently claimed independent or automatically blocked.

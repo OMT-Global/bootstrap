@@ -5,8 +5,8 @@ import { capturePublicGenerator } from "./upgrade-generator.js";
 import { observeUpgradeGovernance, readOwnedGovernance } from "./upgrade-governance.js";
 import { decode, readRegular } from "./upgrade-host.js";
 import { observeManagedCi, readOwnedCiObservation } from "./upgrade-pilot-ci.js";
-import { observePublicPolicies, readOwnedPolicyObservation } from "./upgrade-policy.js";
-import { ObservationFailure } from "./upgrade-public-read.js";
+import { observePublicPolicies, POLICY_PUBLISHER, readOwnedPolicyObservation, type OwnedPolicyObservation } from "./upgrade-policy.js";
+import { ObservationFailure, PublicObservationRead, publicHead, publicRepository, resolvePublicCommit } from "./upgrade-public-read.js";
 import { captureRuntimePolicy, missingRuntimeConfiguration, parseUpgradeRuntimeRequest, readRuntimePolicy } from "./upgrade-runtime-policy.js";
 import type { FleetUpgradePlanEntry } from "./upgrades.js";
 
@@ -96,6 +96,27 @@ export async function runGovernedUpgradeCommand(
   };
 }
 
+async function verifyCurrentPilotInputs(owned: OwnedPolicyObservation, signal: AbortSignal): Promise<void> {
+  const read = new PublicObservationRead(signal, owned.repository.repository);
+  try {
+    await publicRepository(read, POLICY_PUBLISHER);
+    const checks = new Map<string, string>();
+    for (const binding of [owned.sourceBinding, owned.targetBinding]) {
+      const prior = checks.get(binding.ref);
+      if (prior !== undefined && prior !== binding.commit) throw new ObservationFailure("pilot-changed-policy");
+      checks.set(binding.ref, binding.commit);
+    }
+    for (const [ref, commit] of checks) {
+      if (await resolvePublicCommit(read, POLICY_PUBLISHER.repository, ref) !== commit) throw new ObservationFailure("pilot-changed-policy");
+    }
+    await publicRepository(read, POLICY_PUBLISHER);
+    const { repository, defaultBranch } = await publicRepository(read, { ...owned.repository, requireActive: true });
+    if (repository !== owned.repository.repository) throw new ObservationFailure("changed-repository");
+    if (await publicHead(read, repository, defaultBranch) !== owned.repository.head) throw new ObservationFailure("pilot-merged-head-mismatch");
+    read.check();
+  } finally { await read.close(); }
+}
+
 /** Read the evidence for an operator's passing pilot record without creating or authorizing that record. */
 async function observePilotCi(input: unknown, mergedCommit: string): Promise<PilotCiReport | BlockedReport> {
   const signal = AbortSignal.timeout(PLAN_DEADLINE_MS);
@@ -140,7 +161,6 @@ async function observePilotCi(input: unknown, mergedCommit: string): Promise<Pil
     unavailable = "runtime-policy-unavailable";
     const finalPolicy = await captureRuntimePolicy(generator, { signal });
     if (finalPolicy.projectionDigest !== runtimePolicy.projectionDigest) return blocked("runtime-policy-changed");
-    // CI's final remote read rechecks the selected repository after the controller check.
     unavailable = "pilot-ci-unavailable";
     const result = await observeManagedCi(policy, { signal });
     if (result.status !== "observed") return blocked(result.reason ?? unavailable);
@@ -148,6 +168,8 @@ async function observePilotCi(input: unknown, mergedCommit: string): Promise<Pil
     if (ci.policy !== policy || ci.repositoryId !== request.repositoryId || ci.head !== mergedCommit ||
         ci.policyRef !== target.ref || ci.policyCommit !== target.commit ||
         ci.policyDigest !== target.sha256 || ci.policyVersion !== target.version) return blocked("pilot-ci-binding");
+    unavailable = "pilot-changed-evidence";
+    await verifyCurrentPilotInputs(owned, signal);
     signal.throwIfAborted();
     return {
       repository: request.repository, repositoryId: request.repositoryId, head: mergedCommit, target,

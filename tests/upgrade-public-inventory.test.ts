@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { once } from "node:events";
 import { performance } from "node:perf_hooks";
-import { chmod, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createConnection, createServer, type Socket } from "node:net";
 import os from "node:os";
 import { Readable } from "node:stream";
 import path from "node:path";
@@ -27,14 +29,20 @@ import { resolveRepositoryProjection } from "../src/render.js";
 import { discoverPublicManifests } from "../src/upgrade-discovery.js";
 import { capturePublicGenerator } from "../src/upgrade-generator.js";
 import { neutralEnvironment } from "../src/upgrade-host.js";
-import { PublicObservationRead, readPublicDirectory, readPublicFile } from "../src/upgrade-public-read.js";
+import { ObservationFailure, PublicObservationRead, readPublicDirectory, readPublicFile } from "../src/upgrade-public-read.js";
 import { runPublicInventory, collectPublicFleetInventory } from "../src/upgrade-public-inventory.js";
 import { createOwnershipSidecar } from "../src/state.js";
 import { projectLicensePolicy } from "../src/licensing.js";
+import { controlWire } from "../src/private-provenance-control.js";
 import { observePublicPolicies, POLICY_PUBLISHER, readOwnedPolicyObservation, copyOwnedTargetPolicyBytes } from "../src/upgrade-policy.js";
 import { GOVERNANCE_MARKER } from "../src/upgrade-approval-read.js";
 import { RUNTIME_CONTROLLER } from "../src/upgrade-runtime-policy.js";
 import { runGovernedUpgradeCommand, runPilotCiCommand } from "../src/upgrade-runtime.js";
+import { createFleetReadBroker } from "../src/upgrade-read-broker.js";
+import { runFleetReadCommand } from "../src/upgrade-read-entry.js";
+import { serveFleetReadBroker, withFleetReadBroker, type BrokerControllerProof, type BrokerEndpoint } from "../src/upgrade-read-channel.js";
+import { projectBrokerRead } from "../src/upgrade-read-projection.js";
+import { brokerReadPath } from "../src/upgrade-read-protocol.js";
 
 type Json = Record<string, unknown>;
 type Reply = { value: unknown; status?: number; headers?: Record<string, string>; url?: string };
@@ -81,6 +89,8 @@ class PublicFixture {
   calls: { url: string; init: RequestInit }[] = [];
   change?: (url: URL, reply: Reply, call: number) => Reply;
   cohort?: Json;
+  decisions: Json[] = [];
+  pilotPull?: Json;
   constructor(readonly source: Objects, readonly publisher: Objects, readonly head: string, readonly oldPolicy: string,
     readonly newPolicy: string, readonly identity = { repository, id: 42 }) {
     vi.stubGlobal("fetch", vi.fn(this.fetch.bind(this)));
@@ -119,9 +129,11 @@ class PublicFixture {
     if (parts[1] === "orgs") value = [this.metadata(), this.metadata(true)];
     else if (parts.length === 4) value = this.metadata(publisher);
     else if (this.cohort && url.pathname === "/repos/OMT-Global/bootstrap/issues/62") {
-      value = { id: 602, number: governanceIssue, html_url: "https://github.com/OMT-Global/bootstrap/issues/62", comments: 1 };
+      value = { id: 602, number: governanceIssue, html_url: "https://github.com/OMT-Global/bootstrap/issues/62", comments: 1 + this.decisions.length };
     } else if (this.cohort && url.pathname === "/repos/OMT-Global/bootstrap/issues/62/comments") {
-      value = [this.cohort];
+      value = [this.cohort, ...this.decisions];
+    } else if (this.pilotPull && url.pathname === `/repos/OMT-Global/bootstrap/pulls/${this.pilotPull.number}`) {
+      value = this.pilotPull;
     } else if (parts[4] === "git" && parts[5] === "ref") {
       const ref = `refs/${parts.slice(6).map(decodeURIComponent).join("/")}`;
       const sha = !publisher ? this.head : ref === sourceRef ? this.oldPolicy : this.newPolicy;
@@ -165,7 +177,7 @@ async function fixture(options: { policyVersion?: string; managed?: boolean; bun
     ...(options.governed ? { fleetRuntime: {
       schemaVersion: 1 as const, organization: "OMT-Global", repositories: [identity],
       governance: { ...identity, issue: governanceIssue },
-      actors: [{ id: governanceActor.id, login: governanceActor.login, roles: ["cohort" as const] }]
+      actors: [{ id: governanceActor.id, login: governanceActor.login, roles: ["cohort" as const, "pilot" as const] }]
     } } : {}),
     repo: { ...(options.explicitClass === false ? {} : { class: "cli" as const }), managedPaths: options.managed === false ? ["LICENSE"] : ["project.bootstrap.yaml", workflowPath, "README.md"] },
     ci: { codeqlLanguages: ["javascript-typescript" as const] }, ...(license ? { license } : {}),
@@ -297,6 +309,279 @@ async function pilotCiRequest() {
   return { ...data, target };
 }
 
+const fixtureBrokerHeader = "x-bootstrap-fixture-transport";
+
+async function withFixtureBrokerEndpoint<T>(handler: BrokerEndpoint, operation: (socket: Socket) => Promise<T>) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "bsrb-"));
+  roots.push(directory);
+  const address = path.join(directory, "read");
+  const server = createServer();
+  const accepted = once(server, "connection") as Promise<[Socket]>;
+  server.listen(address);
+  await once(server, "listening");
+  const socket = createConnection(address);
+  const connected = once(socket, "connect");
+  let endpoint: Socket | undefined;
+  let serving: Promise<void> | undefined;
+  try {
+    [endpoint] = await accepted;
+    await connected;
+    serving = serveFleetReadBroker(endpoint, handler);
+    // Keep the provider cleanup result handled while the client reads its terminal reply.
+    void serving.catch(() => {});
+    const result = await operation(socket);
+    await serving;
+    return result;
+  } finally {
+    socket.destroy();
+    endpoint?.destroy();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await serving;
+  }
+}
+
+async function withFixtureReadBroker<T>(network: PublicFixture, operation: () => Promise<T>) {
+  const bindings: BrokerControllerProof[] = [];
+  let closed = false;
+  const result = await withFixtureBrokerEndpoint({
+    async read(request, _paginated, signal) {
+      signal.throwIfAborted();
+      const response = await network.fetch("https://api.github.com" + brokerReadPath(request),
+        { method: "GET", headers: { [fixtureBrokerHeader]: "broker" }, signal });
+      if (response.status !== 200) {
+        throw new ObservationFailure(response.status === 429 ? "rate-limit" : "http-error", response.status);
+      }
+      const raw = await response.text();
+      return { value: projectBrokerRead(request, JSON.parse(raw)), link: response.headers.get("link"), bytes: Buffer.byteLength(raw) };
+    },
+    async bindController(proof) { bindings.push(proof); },
+    async close() { closed = true; }
+  }, (socket) => withFleetReadBroker(socket, AbortSignal.timeout(20_000), operation));
+  expect(closed).toBe(true);
+  return { result, bindings };
+}
+
+function composedBroker(network: PublicFixture, revocationStatus: 204 | 503 = 204) {
+  const organization = { id: 7, login: "OMT-Global", type: "Organization" };
+  const permissions = { metadata: "read", contents: "read", issues: "read", actions: "read", checks: "read" };
+  const installation = { id: 17, app_id: 9, target_id: organization.id, target_type: organization.type,
+    account: organization, repository_selection: "selected", suspended_at: null, permissions };
+  const jwt = "fabricated.fixture.signature";
+  const grants: { repository: Json; permissions: Json; revoked: boolean; revocations: number }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    const auth = new Headers(init.headers).get("authorization");
+    const grant = grants.find((_, index) => auth === `Bearer fabricated-test-read-grant-${index + 1}`);
+    const route = `${init.method} ${url.pathname}`;
+    const json = (data: unknown, status = 200) => {
+      const response = new Response(status === 204 ? null : JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+      Object.defineProperty(response, "url", { value: url.href });
+      return response;
+    };
+    if (auth === `Bearer ${jwt}`) {
+      if (route === "GET /app") return json({ id: installation.app_id, owner: organization, permissions });
+      if (route === "GET /app/installations/17") return json(installation);
+      if (route === "POST /app/installations/17/access_tokens") {
+        const asked = JSON.parse(String(init.body));
+        const selection = [network.metadata(), network.metadata(true)].filter((row) => asked.repository_ids.includes(row.id));
+        if (asked.repository_ids.length !== 1 || selection.length !== 1) throw new Error("Unexpected fixture repository grant");
+        grants.push({ repository: selection[0]!, permissions: asked.permissions, revoked: false, revocations: 0 });
+        return json({ token: `fabricated-test-read-grant-${grants.length}`, repositories: selection, permissions: asked.permissions,
+          repository_selection: "selected", expires_at: new Date(Date.now() + 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z") }, 201);
+      }
+    }
+    if (grant && !grant.revoked) {
+      if (route === "GET /installation/repositories") return json({ total_count: 1, repositories: [grant.repository] });
+      if (route === "DELETE /installation/token") {
+        grant.revocations++;
+        grant.revoked = revocationStatus === 204;
+        return json(null, revocationStatus);
+      }
+      if (url.pathname === `/repos/${grant.repository.full_name}` || url.pathname.startsWith(`/repos/${grant.repository.full_name}/`)) {
+        return network.fetch(input, init);
+      }
+    }
+    if (auth === null) return network.fetch(input, init);
+    throw new Error("Unexpected fabricated authorization or endpoint");
+  }));
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const build = "f".repeat(64);
+  const now = Date.now();
+  const enrollment = controlWire({ domain: "bootstrap-fleet-public-read", version: 1, canonicalization: "sorted-json-v1", epoch: 1,
+    issuedAt: new Date(now - 1_000).toISOString(), expiresAt: new Date(now + 60_000).toISOString(), controllerSha256: build,
+    app: { appId: installation.app_id, installationId: installation.id, organization: organization.login, organizationId: organization.id, permissions },
+    repositories: [{ id: RUNTIME_CONTROLLER.id, repository: RUNTIME_CONTROLLER.repository, inventory: true, pilot: true, governanceIssue },
+      { id: POLICY_PUBLISHER.id, repository: POLICY_PUBLISHER.repository, inventory: true, pilot: false }] });
+  const handler = createFleetReadBroker(enrollment, sign(null, enrollment, privateKey), { ownerSigningKey: publicKey, minimumEpoch: 1,
+    organizationId: organization.id, verifiedControllerSha256: build }, async () => jwt, AbortSignal.timeout(20_000));
+  return { handler, grants };
+}
+
+function publicRequests(network: PublicFixture) {
+  return network.calls.filter(({ init }) => !new Headers(init.headers).has(fixtureBrokerHeader));
+}
+
+describe("governed public fleet through the internal read broker", () => {
+  it("preserves the complete dry-run result and keeps each paired organization scan anonymous", async () => {
+    const data = await governedRequest();
+    const baseline = await runGovernedUpgradeCommand(data.requestFile, { json: true });
+    expect(baseline.exitCode, baseline.output).toBe(0);
+    data.network.calls.length = 0;
+
+    const { result, bindings } = await withFixtureReadBroker(data.network,
+      () => runGovernedUpgradeCommand(data.requestFile, { json: true }));
+    expect(result).toEqual(baseline);
+    expect(bindings.length).toBeGreaterThanOrEqual(2);
+    const manifestSha256 = createHash("sha256").update(await readFile(path.join(data.sourceRoot, "project.bootstrap.yaml"))).digest("hex");
+    expect(bindings.every((proof) => proof.repository === RUNTIME_CONTROLLER.repository && proof.id === RUNTIME_CONTROLLER.id &&
+      proof.defaultBranch === "main" && proof.commit === data.head && proof.manifestSha256 === manifestSha256)).toBe(true);
+    expect(publicRequests(data.network).map(({ url }) => new URL(url).pathname)).toEqual([
+      "/orgs/OMT-Global/repos", "/orgs/OMT-Global/repos", "/orgs/OMT-Global/repos", "/orgs/OMT-Global/repos"
+    ]);
+    expect(data.network.calls.length).toBeGreaterThan(90);
+  });
+
+  it("does not classify an unenrolled repository as unmanaged or fall back anonymously", async () => {
+    const data = await governedRequest();
+    data.network.change = (url, reply) => url.pathname === "/repos/OMT-Global/flow"
+      ? { value: { message: "fabricated scope denial" }, status: 403 } : reply;
+    const { result } = await withFixtureReadBroker(data.network,
+      () => runGovernedUpgradeCommand(data.requestFile, { json: true }));
+    expect(JSON.parse(result.output)).toMatchObject({ status: "blocked", reason: "fleet-incomplete" });
+    expect(publicRequests(data.network).every(({ url }) => new URL(url).pathname.startsWith("/orgs/"))).toBe(true);
+    expect(data.network.calls.some(({ url }) => new URL(url).pathname.includes("/issues/"))).toBe(false);
+  });
+
+  it("preserves the existing CI evidence digest using corroborated public documents", async () => {
+    const data = await pilotCiRequest();
+    // Model a CI public field that is hashed by older callers but outside the broker projection.
+    data.network.change = (url, reply) => new URL(url).pathname.includes("/check-runs/")
+      ? { value: { ...reply.value as Json, extra_public_description: "kept for old digest" } } : reply;
+    const baseline = await runPilotCiCommand(data.requestFile, data.head, { json: true });
+    expect(baseline.exitCode, baseline.output).toBe(0);
+    data.network.calls.length = 0;
+
+    const { result } = await withFixtureReadBroker(data.network,
+      () => runPilotCiCommand(data.requestFile, data.head, { json: true }));
+    expect(result).toEqual(baseline);
+    const anonymous = publicRequests(data.network);
+    expect(anonymous.filter(({ url }) => new URL(url).pathname.startsWith("/orgs/"))).toHaveLength(2);
+    expect(anonymous.filter(({ url }) => new URL(url).pathname.includes("/check-runs/"))).toHaveLength(10);
+    expect(anonymous.filter(({ url }) => new URL(url).pathname.endsWith("/jobs"))).toHaveLength(2);
+    expect(anonymous).toHaveLength(14);
+    expect(data.network.calls.length).toBeGreaterThan(85);
+  });
+
+  it("blocks differing public CI digest inputs without releasing evidence", async () => {
+    const data = await pilotCiRequest();
+    data.network.change = (url, reply) => {
+      const headers = new Headers(data.network.calls.at(-1)?.init.headers);
+      return url.pathname === "/repos/OMT-Global/bootstrap/check-runs/500" && !headers.has(fixtureBrokerHeader)
+        ? { value: { ...reply.value as Json, conclusion: "failure" } } : reply;
+    };
+    const { result } = await withFixtureReadBroker(data.network,
+      () => runPilotCiCommand(data.requestFile, data.head, { json: true }));
+    expect(JSON.parse(result.output)).toMatchObject({ status: "blocked", reason: "changed-evidence" });
+    expect(JSON.parse(result.output)).not.toHaveProperty("ci");
+  });
+
+  it.each(["dry run", "pilot CI"] as const)("composes the actual broker and issuer for %s", async (kind) => {
+    const pilot = kind === "pilot CI";
+    const data = await (pilot ? pilotCiRequest() : governedRequest());
+    const operation = () => pilot ? runPilotCiCommand(data.requestFile, data.head, { json: true })
+      : runGovernedUpgradeCommand(data.requestFile, { json: true });
+    const baseline = await operation();
+    expect(baseline.exitCode, baseline.output).toBe(0);
+    data.network.calls.length = 0;
+    const { handler, grants } = composedBroker(data.network);
+    expect(await withFixtureBrokerEndpoint(handler, (socket) => runFleetReadCommand(socket, AbortSignal.timeout(20_000), pilot
+      ? { kind: "pilot-ci", requestPath: data.requestFile, mergedCommit: data.head, json: true }
+      : { kind: "dry-run", requestPath: data.requestFile, json: true }))).toEqual(baseline);
+    expect(grants.map(({ repository, permissions, revoked }) => [repository.id, permissions, revoked])).toEqual([
+      [RUNTIME_CONTROLLER.id, { metadata: "read", contents: "read" }, true],
+      [POLICY_PUBLISHER.id, { metadata: "read", contents: "read" }, true],
+      [RUNTIME_CONTROLLER.id, pilot ? { metadata: "read", actions: "read", checks: "read" } : { metadata: "read", issues: "read" }, true]
+    ]);
+    const anonymous = data.network.calls.filter(({ init }) => !new Headers(init.headers).has("authorization"));
+    expect(anonymous).toHaveLength(pilot ? 14 : 4);
+    expect(anonymous.every(({ url }) => /^\/(orgs\/|repos\/OMT-Global\/bootstrap\/(check-runs\/|actions\/runs\/))/.test(new URL(url).pathname))).toBe(true);
+  });
+
+  it("withholds brokered pilot CI evidence after an anonymous secondary rate limit and revokes every grant", async () => {
+    const data = await pilotCiRequest();
+    const corroborationPath = "/repos/OMT-Global/bootstrap/check-runs/500";
+    data.network.change = (url, reply) => {
+      const headers = new Headers(data.network.calls.at(-1)?.init.headers);
+      return url.pathname === corroborationPath && !headers.has("authorization")
+        ? { value: { message: "fabricated provider detail" }, status: 403, headers: { "Retry-After": "60" } }
+        : reply;
+    };
+    const { handler, grants } = composedBroker(data.network);
+    const result = await withFixtureBrokerEndpoint(handler, (socket) => runFleetReadCommand(socket, AbortSignal.timeout(20_000),
+      { kind: "pilot-ci", requestPath: data.requestFile, mergedCommit: data.head, json: true }));
+
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.output)).toMatchObject({
+      status: "blocked", reason: "rate-limit", authority: "none", publication: "unavailable"
+    });
+    expect(JSON.parse(result.output)).not.toHaveProperty("ci");
+    expect(result.output).not.toContain("fabricated provider detail");
+    const observations = data.network.calls.filter(({ url }) => new URL(url).pathname === corroborationPath);
+    expect(observations.map(({ init }) => new Headers(init.headers).has("authorization"))).toEqual([true, false]);
+    expect(grants.map(({ revoked, revocations }) => [revoked, revocations])).toEqual([[true, 1], [true, 1], [true, 1]]);
+  });
+
+  it.each(["dry run", "pilot CI"] as const)("withholds the %s result when the scoped App leases cannot be revoked", async (kind) => {
+    const pilot = kind === "pilot CI";
+    const data = await (pilot ? pilotCiRequest() : governedRequest());
+    const { handler, grants } = composedBroker(data.network, 503);
+    let clientFailure: unknown;
+    await expect(withFixtureBrokerEndpoint(handler, async (socket) => {
+      try {
+        return await runFleetReadCommand(socket, AbortSignal.timeout(20_000), pilot
+          ? { kind: "pilot-ci", requestPath: data.requestFile, mergedCommit: data.head, json: true }
+          : { kind: "dry-run", requestPath: data.requestFile, json: true });
+      } catch (error) {
+        clientFailure = error;
+        throw error;
+      }
+    })).rejects.toMatchObject({ code: "broker-cleanup" });
+    expect(clientFailure).toMatchObject({ code: "broker-cleanup" });
+    expect(grants.map(({ revoked, revocations }) => [revoked, revocations])).toEqual([
+      [false, 1], [false, 1], [false, 1]
+    ]);
+    const anonymous = data.network.calls.filter(({ init }) => !new Headers(init.headers).has("authorization"));
+    expect(anonymous).toHaveLength(pilot ? 14 : 4);
+  });
+
+  it.each([true, false])("reads the exact reported pilot pull only when its actor is authorized (%s)", async (authorized) => {
+    const data = await governedRequest();
+    const number = 716;
+    const id = 717;
+    const candidate = "a".repeat(40);
+    const repo = { id: RUNTIME_CONTROLLER.id };
+    const baseUrl = "https://github.com/OMT-Global/bootstrap";
+    data.network.pilotPull = { number, html_url: `${baseUrl}/pull/${number}`, state: "closed", merged: false, merge_commit_sha: null,
+      head: { sha: candidate, ref: "pilot", repo }, base: { sha: data.head, ref: "main", repo } };
+    data.network.decisions.push({ id, user: authorized ? governanceActor : { ...governanceActor, id: 502 },
+      body: GOVERNANCE_MARKER + JSON.stringify({ schemaVersion: 1, kind: "pilot-outcome", cohort: cohortComment,
+        repositoryId: repo.id, targetDigest: data.target.sha256, outcome: "failed", candidateCommit: candidate, pullNumber: number,
+        failure: "Fabricated unsuccessful pilot" }), html_url: `${baseUrl}/issues/62#issuecomment-${id}`,
+      url: `https://api.github.com/repos/OMT-Global/bootstrap/issues/comments/${id}`,
+      issue_url: "https://api.github.com/repos/OMT-Global/bootstrap/issues/62", created_at: ended, updated_at: ended });
+    const { handler } = composedBroker(data.network);
+    const result = await withFixtureBrokerEndpoint(handler, (socket) => runFleetReadCommand(socket, AbortSignal.timeout(20_000),
+      { kind: "dry-run", requestPath: data.requestFile, json: true }));
+    expect(JSON.parse(result.output)).toMatchObject(authorized ? { status: "blocked", reason: "pilot-failed-remediation-required" } : { status: "planned" });
+    const pulls = data.network.calls.filter(({ url }) => new URL(url).pathname.includes("/pulls/"));
+    expect(pulls).toHaveLength(authorized ? 2 : 0);
+    if (authorized) {
+      expect(pulls.every(({ url }) => url === `https://api.github.com/repos/OMT-Global/bootstrap/pulls/${number}`)).toBe(true);
+      expect(pulls.map(({ init }) => new Headers(init.headers).has("authorization"))).toEqual([true, false]);
+    }
+  });
+});
+
 describe("pilot CI evidence with real Git and fabricated GitHub responses", () => {
   it("prints the four fields for the verified current head and target", async () => {
     const data = await pilotCiRequest();
@@ -336,6 +621,53 @@ describe("pilot CI evidence with real Git and fabricated GitHub responses", () =
     expect(moved.exitCode).toBe(1);
     expect(JSON.parse(moved.output)).toMatchObject({ status: "blocked", reason: "ci-changed-head" });
     expect(JSON.parse(moved.output)).not.toHaveProperty("ci");
+  });
+
+  it("refuses a Flow tag move after collecting CI evidence", async () => {
+    const data = await pilotCiRequest();
+    data.network.change = (url, reply) => {
+      const startedCi = data.network.calls.some((call) => new URL(call.url).pathname.includes("/actions/"));
+      return startedCi && url.pathname === "/repos/OMT-Global/flow/git/ref/tags/v1.0.1"
+        ? { value: { ref: sourceRef, object: { type: "commit", sha: data.network.newPolicy } } } : reply;
+    };
+    const moved = await runPilotCiCommand(data.requestFile, data.head, { json: true });
+    expect(JSON.parse(moved.output)).toMatchObject({ status: "blocked", reason: "pilot-changed-policy" });
+  });
+
+  it.each(["archived", "disabled", "fork"])("refuses a selected repository that becomes %s during CI", async (flag) => {
+    const data = await pilotCiRequest();
+    data.network.change = (url, reply) => {
+      const startedCi = data.network.calls.some((call) => new URL(call.url).pathname.includes("/actions/"));
+      return startedCi && url.pathname === "/repos/OMT-Global/bootstrap"
+        ? { value: { ...reply.value as Json, [flag]: true } } : reply;
+    };
+    const inactive = await runPilotCiCommand(data.requestFile, data.head, { json: true });
+    expect(JSON.parse(inactive.output)).toMatchObject({ status: "blocked", reason: "changed-repository" });
+  });
+
+  it("rechecks the selected canonical repository name after CI", async () => {
+    const data = await pilotCiRequest();
+    data.network.change = (url, reply) => {
+      const checkedCi = data.network.calls.some((call) => new URL(call.url).pathname.includes("/check-runs/"));
+      return checkedCi && url.pathname === "/repos/OMT-Global/bootstrap"
+        ? { value: { ...reply.value as Json, full_name: "OMT-Global/Bootstrap" } } : reply;
+    };
+    const result = await runPilotCiCommand(data.requestFile, data.head, { json: true });
+    expect(JSON.parse(result.output)).toMatchObject({ status: "blocked", reason: "changed-repository" });
+  });
+
+  it("rechecks the selected head after its final mutable Flow ref read", async () => {
+    const data = await pilotCiRequest();
+    let finalFlowRead = false;
+    data.network.change = (url, reply) => {
+      const startedCi = data.network.calls.some((call) => new URL(call.url).pathname.includes("/actions/"));
+      if (startedCi && url.pathname === "/repos/OMT-Global/flow/git/ref/tags/v1.0.1") finalFlowRead = true;
+      return finalFlowRead && url.pathname === "/repos/OMT-Global/bootstrap/git/ref/heads/main"
+        ? { value: { ref: "refs/heads/main", object: { type: "commit", sha: "f".repeat(40) } } } : reply;
+    };
+    const moved = await runPilotCiCommand(data.requestFile, data.head, { json: true });
+    expect(JSON.parse(moved.output)).toMatchObject({ status: "blocked", reason: "pilot-merged-head-mismatch" });
+    expect(data.network.calls.at(-1)?.url).toBe("https://api.github.com/repos/OMT-Global/bootstrap/git/ref/heads/main");
   });
 
   it("refuses an enrolled repository whose current policy differs from the selected target", async () => {

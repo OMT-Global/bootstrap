@@ -7,6 +7,30 @@ const execFileAsync = promisify(execFile);
 const tsx = new URL("../node_modules/.bin/tsx", import.meta.url).pathname;
 const cli = new URL("../src/cli.ts", import.meta.url).pathname;
 
+describe("fleet command transport", () => {
+  it("reports an anonymous provider rate limit from the discovery CLI", async () => {
+    const provider = new URL("./fixtures/fleet-discovery-rate-limit.mjs", import.meta.url).href;
+    const attempt = await execFileAsync(process.execPath, [
+      "--import", "tsx", "--import", provider, cli, "discover-public-fleet", "--org", "OMT-Global", "--json"
+    ]).catch((error: { code: number; stdout: string; stderr: string }) => error);
+    expect(attempt).toMatchObject({ code: 1, stderr: "" });
+    expect(JSON.parse(attempt.stdout)).toMatchObject({
+      status: "incomplete", failure: { code: "rate-limit", httpStatus: 403 }
+    });
+    expect(attempt.stdout).not.toContain("fabricated provider detail");
+  });
+
+  it.each([
+    ["upgrade-public-repository", "--request", "/nonexistent/fixture"],
+    ["observe-fleet-pilot-ci", "--request", "/nonexistent/fixture", "--merged-commit", "b".repeat(40)]
+  ])("rejects caller credentials on the ordinary %s command", async (...command) => {
+    const attempt = await execFileAsync(tsx, [cli, ...command, "--read-token-stdin", "--json"])
+      .catch((error: { code: number; stdout: string; stderr: string }) => error);
+    expect(attempt).toMatchObject({ code: 1, stdout: "" });
+    expect(attempt.stderr).toContain("unknown option '--read-token-stdin'");
+  });
+});
+
 describe("CLI help", () => {
   it("exposes a read-only observed inventory with explicit source selectors", async () => {
     const result = await execFileAsync(tsx, [cli, "inventory-public-fleet", "--help"]);

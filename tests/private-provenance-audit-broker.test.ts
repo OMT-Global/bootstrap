@@ -1,3 +1,4 @@
+import { NATIVE_REVIEW_MARKER } from "../src/private-provenance-native-contract.js";
 import { createHash, createPrivateKey, generateKeyPairSync, type KeyObject, type X509Certificate } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { IncomingMessage, ServerResponse, type RequestListener } from "node:http";
@@ -162,7 +163,9 @@ function wire(listener: RequestListener, publicKey: KeyObject, fault: Fault | un
   return { requests, sends, setHeaders };
 }
 
-async function fixture(fault?: Fault, readFault?: ReadFault, bootstrapRootExpiry?: string) {
+type HistoricalStage = { signer: "native" | "github"; manifest: "native" | "github" };
+async function fixture(fault?: Fault, readFault?: ReadFault, bootstrapRootExpiry?: string, stage?: HistoricalStage) {
+  let historicalNativeKey: string | undefined;
   const { publicKey } = generateKeyPairSync("ed25519");
   const pin = createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex");
   const wrapped = { transport: Buffer.alloc(48, 0x4a), ack: Buffer.alloc(48, 0x4b) };
@@ -227,7 +230,11 @@ async function fixture(fault?: Fault, readFault?: ReadFault, bootstrapRootExpiry
         Metadata: metadata, ContentLength: storedEvent!.length, Body: Readable.from([storedEvent!]) };
     }
     return value;
-  }, ({ binding, rootKey }: { binding: DeploymentBinding; rootKey: PrivateControlKey }) => {
+  }, ({ binding, rootKey, key }: { binding: DeploymentBinding; rootKey: PrivateControlKey; key: (purpose: string) => string }) => {
+    if (stage) {
+      historicalNativeKey = key("public-manifest");
+      binding.keys.find((item) => item.fingerprint === historicalNativeKey)!.nativeStage = true;
+    }
     binding.endpoints.find((endpoint) => endpoint.purpose === "audit")!.tlsSpkiSha256 = pin;
     binding.endpoints.find((endpoint) => endpoint.purpose === "read")!.tlsSpkiSha256 = pin;
     if (bootstrapRootExpiry) rootKey.notAfter = bootstrapRootExpiry;
@@ -285,9 +292,11 @@ async function fixture(fault?: Fault, readFault?: ReadFault, bootstrapRootExpiry
   const expiresAt = new Date(now.getTime() + 240_000).toISOString();
   const subject = { repository: "fixture/control", commitSha: "b".repeat(40) };
   const runId = "gh-100-2";
-  const publicSigner = h.installed.keys.find((item) => item.purpose === "public-manifest")!;
+  const publicSigner = stage?.signer === "native"
+    ? h.installed.binding.keys.find((item) => item.fingerprint === historicalNativeKey)!
+    : h.installed.keys.find((item) => item.purpose === "public-manifest")!;
   const manifest = createPublicProvenance({ runId, subject: { ...subject, ref: "refs/heads/main" },
-    execution: { workflow: "Fabricated evidence", createdAt: capturedAt }, reviewers: [{ login: "fabricated-reviewer", state: "approved" }] });
+    execution: { workflow: stage?.manifest === "native" ? NATIVE_REVIEW_MARKER : "Fabricated evidence", createdAt: capturedAt }, reviewers: [{ login: "fabricated-reviewer", state: "approved" }] });
   const signedPublicEnvelope = controlWire(signPublicProvenance(manifest,
     { privateKey: h.f.testKeyPair(publicSigner.fingerprint).privateKey, signedAt: capturedAt }));
   const base = codec.privateProvenanceBinding({ signedPublicEnvelope, expected: { ...subject, runId }, trustedPublicKeys: [publicSigner.publicJwk] });
@@ -350,6 +359,23 @@ afterEach(() => {
 });
 
 describe("broker audit delivery using the actual protected listener", () => {
+  it.each([
+    ["native", "github"], ["github", "native"]
+  ] as const)("rejects a %s public key on a %s record before fetching its payload", async (signer, manifest) => {
+    const f = await fixture(undefined, "none", undefined, { signer, manifest });
+    const { requesterSocket, admission, record } = await f.prepareRead();
+    await expect(identity.readPrivateRoleBundle(f.brokerIdentity, requesterSocket, admission, record))
+      .rejects.toBeInstanceOf(identity.PrivateIdentityError);
+    expect(f.h.payloadCalls()).toHaveLength(0);
+    expect(f.clientKmsCalls).toHaveLength(0);
+  });
+
+  it("reads retained native evidence with its enrolled historical native key", async () => {
+    const f = await fixture(undefined, "none", undefined, { signer: "native", manifest: "native" });
+    const { requesterSocket, admission, record } = await f.prepareRead();
+    expect(await identity.readPrivateRoleBundle(f.brokerIdentity, requesterSocket, admission, record)).toEqual(f.plaintext);
+  });
+
   it("sends one authenticated audit body on the challenged TLS socket, then verifies its exact acknowledgment", async () => {
     const f = await fixture();
     const send = identity.createPrivateRoleReadBrokerAudit(f.brokerIdentity);

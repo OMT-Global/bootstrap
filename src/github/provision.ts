@@ -1,10 +1,12 @@
 import type { BootstrapManifest, PlannedGitHubAction } from "../types.js";
 import { releaseEnvironmentPolicyError } from "../manifest.js";
 import { GitHubClient } from "./client.js";
+import { verifyPublicCodeScanning } from "./code-scanning.js";
 
 interface GitHubRepo {
   name: string;
   full_name: string;
+  default_branch?: string;
   private: boolean;
   visibility: string;
   allow_auto_merge?: boolean;
@@ -21,11 +23,6 @@ interface SecurityFeatureState {
 
 interface ActionsVariableState {
   value?: string;
-}
-
-interface CodeScanningAnalysisState {
-  error?: string;
-  category?: string;
 }
 
 interface GitHubOwner {
@@ -227,11 +224,7 @@ async function planPublicSecurity(
   const dependencyReviewVariableEndpoint = publicSecurityEndpoint(manifest, "actions/variables/DEPENDENCY_REVIEW_ENABLED");
   let privateReportingUnavailable = false;
   let codeScanningUnavailable = false;
-  const codeScanningEndpoint = publicSecurityEndpoint(
-    manifest,
-    `code-scanning/analyses?ref=${encodeURIComponent(`refs/heads/${manifest.project.defaultBranch}`)}&tool_name=CodeQL&per_page=100`
-  );
-  const [alerts, automatedFixes, privateReporting, dependencyReviewVariable, codeScanningAnalyses] = await Promise.all([
+  const [alerts, automatedFixes, privateReporting, dependencyReviewVariable, codeScanningVerified] = await Promise.all([
     client.tryApi<Record<string, never>>("GET", publicSecurityEndpoint(manifest, "vulnerability-alerts")),
     client.tryApi<SecurityFeatureState>("GET", publicSecurityEndpoint(manifest, "automated-security-fixes")),
     client.tryApi<SecurityFeatureState>("GET", publicSecurityEndpoint(manifest, "private-vulnerability-reporting")).catch((error) => {
@@ -240,26 +233,15 @@ async function planPublicSecurity(
       return undefined;
     }),
     client.tryApi<ActionsVariableState>("GET", dependencyReviewVariableEndpoint),
-    client.tryApi<CodeScanningAnalysisState[]>("GET", codeScanningEndpoint).catch((error) => {
+    verifyPublicCodeScanning(manifest, repo?.default_branch, client).catch((error) => {
       if (!isCodeScanningPlanCapabilityLimit(error)) throw error;
       codeScanningUnavailable = true;
-      return undefined;
+      return false;
     })
   ]);
   // GitHub returns 204 with no body when alerts are enabled; GitHubClient.api
   // normalizes that successful empty response to {}, while only a 404 becomes undefined.
   const alertsEnabled = alerts !== undefined;
-  const successfulCodeScanningCategories = codeScanningAnalyses
-    ?.filter((analysis) => analysis.error === "")
-    .map((analysis) => analysis.category)
-    .filter((category): category is string => Boolean(category)) ?? [];
-  const codeScanningVerified = manifest.ci.codeqlLanguages.length > 0 &&
-    manifest.ci.codeqlLanguages.every(
-      (language) => successfulCodeScanningCategories.some(
-        (category) => category.startsWith(".github/workflows/security.yml:codeql/") &&
-          category.endsWith(`/language:${language}`)
-      )
-    );
   const disabled = [
     !alertsEnabled ? "dependency graph and Dependabot alerts" : null,
     dependencyReviewVariable?.value !== "true" ? "dependency review activation" : null,

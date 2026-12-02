@@ -7,6 +7,17 @@ import type { CommandResult, CommandRunner } from "../src/lib/process.js";
 
 const PUBLIC_REPO_ENDPOINT = "/repos/acme/example";
 const CODE_SCANNING_ENDPOINT = `${PUBLIC_REPO_ENDPOINT}/code-scanning/analyses?ref=refs%2Fheads%2Fmain&tool_name=CodeQL&per_page=100`;
+const planHead = "a".repeat(40);
+const advancedKey = ".github/workflows/security.yml:codeql";
+const defaultWorkflow = "dynamic/github-code-scanning/codeql";
+
+function analysis(language: string, key = advancedKey) {
+  return {
+    ref: "refs/heads/main", commit_sha: planHead, error: "", analysis_key: key,
+    category: `/language:${language}`, created_at: "2026-11-28T20:21:52Z",
+    tool: { name: "CodeQL", guid: null, version: "2.25.0" }
+  };
+}
 
 function publicManifest(createRepo?: boolean) {
   return normalizeManifest({
@@ -20,6 +31,7 @@ function publicRepo(scanning?: "enabled" | "disabled") {
   return {
     name: "example",
     full_name: "acme/example",
+    default_branch: "main",
     private: false,
     visibility: "public",
     ...(scanning
@@ -40,9 +52,60 @@ function publicPlanClient(
   return {
     isAvailable: async () => true,
     isAuthenticated: async () => true,
-    tryApi: async (_method: string, endpoint: string) => endpoint === PUBLIC_REPO_ENDPOINT ? repo : resolve(endpoint),
+    tryApi: async (_method: string, endpoint: string) => {
+      if (endpoint === PUBLIC_REPO_ENDPOINT) return repo;
+      const value = await resolve(endpoint);
+      if (value === undefined && endpoint === `${PUBLIC_REPO_ENDPOINT}/branches/main`) {
+        return { name: "main", commit: { sha: planHead } };
+      }
+      return value;
+    },
     api: async (_method: string, endpoint: string) => endpoint === "/users/acme" ? { login: "acme", type: "Organization" } : {}
   };
+}
+
+const defaultRunsEndpoint = `${PUBLIC_REPO_ENDPOINT}/actions/runs?event=dynamic&branch=main&head_sha=${planHead}&per_page=100`;
+const allJobsEndpoint = (id: number) => `${PUBLIC_REPO_ENDPOINT}/actions/runs/${id}/jobs?filter=all&per_page=100`;
+
+function defaultScanningFixture() {
+  const languages = ["actions", "python"];
+  const manifest = normalizeManifest({
+    project: { name: "example", owner: "acme", visibility: "public" },
+    archetype: { kind: "generic-empty" }, ci: { codeqlSetup: "default", codeqlLanguages: ["actions", "python"] }
+  });
+  const rows = languages.map(language => analysis(language, `${defaultWorkflow}:analyze`));
+  const setup = { state: "configured", languages, runner_type: "standard", runner_label: null as string | null };
+  const run = { id: 42, run_attempt: 2, path: defaultWorkflow, event: "dynamic", head_branch: "main",
+    head_sha: planHead, status: "completed", conclusion: "success", created_at: "2026-11-28T20:18:00Z",
+    run_started_at: "2026-11-28T20:21:20Z", updated_at: "2026-11-28T20:22:18Z" };
+  const jobs = languages.map((language, i) => ({
+    id: 601 + i, name: `Analyze (${language})`, head_sha: planHead, run_id: run.id, run_attempt: 2,
+    status: "completed", conclusion: "success", runner_group_id: 0, runner_group_name: "GitHub Actions",
+    runner_id: 27 + i, runner_name: `GitHub Actions ${27 + i}`, labels: ["ubuntu-latest"],
+    started_at: "2026-11-28T20:21:24Z", completed_at: "2026-11-28T20:22:16Z"
+  }));
+  const runPage = { total_count: 1, workflow_runs: [run] };
+  const jobPage = { total_count: jobs.length, jobs };
+  const responses = new Map<string, unknown>([
+    [CODE_SCANNING_ENDPOINT, rows], [`${PUBLIC_REPO_ENDPOINT}/code-scanning/default-setup`, setup],
+    [defaultRunsEndpoint, runPage], [allJobsEndpoint(run.id), jobPage],
+    [`${PUBLIC_REPO_ENDPOINT}/vulnerability-alerts`, {}],
+    [`${PUBLIC_REPO_ENDPOINT}/automated-security-fixes`, { enabled: true, paused: false }],
+    [`${PUBLIC_REPO_ENDPOINT}/private-vulnerability-reporting`, { enabled: true }],
+    [`${PUBLIC_REPO_ENDPOINT}/actions/variables/DEPENDENCY_REVIEW_ENABLED`, { value: "true" }]
+  ]);
+  const seen: string[] = [];
+  const client = publicPlanClient(endpoint => {
+    seen.push(endpoint);
+    if (endpoint === `${PUBLIC_REPO_ENDPOINT}/actions/runs/42/attempts/2/jobs?per_page=100`) {
+      const current = jobs.filter(job => job.run_attempt === 2);
+      return { total_count: current.length, jobs: current };
+    }
+    return responses.get(endpoint);
+  }, publicRepo("enabled"));
+  const verdict = async () => (await planGitHub(manifest, client as never))
+    .find(action => action.id.startsWith("security-baseline"))?.id;
+  return { rows, setup, run, jobs, runPage, jobPage, responses, seen, verdict };
 }
 
 describe("GitHub provisioning", () => {
@@ -462,7 +525,7 @@ describe("GitHub provisioning", () => {
       (endpoint) => {
         if (endpoint === `${PUBLIC_REPO_ENDPOINT}/private-vulnerability-reporting`) return { enabled: false };
         if (endpoint === CODE_SCANNING_ENDPOINT) {
-          return [{ error: "", category: ".github/workflows/security.yml:codeql/language:javascript-typescript" }];
+          return [analysis("javascript-typescript")];
         }
         return undefined;
       },
@@ -500,7 +563,7 @@ describe("GitHub provisioning", () => {
         if (endpoint === `${PUBLIC_REPO_ENDPOINT}/automated-security-fixes`) return { enabled: true, paused: fixesPaused };
         if (endpoint === `${PUBLIC_REPO_ENDPOINT}/private-vulnerability-reporting`) return { enabled: true };
         if (endpoint === CODE_SCANNING_ENDPOINT) {
-          return [{ error: "", category: ".github/workflows/security.yml:codeql/language:javascript-typescript" }];
+          return [{ ...analysis("javascript-typescript"), analysis_key: undefined, category: `${advancedKey}/language:javascript-typescript` }];
         }
         if (endpoint === `${PUBLIC_REPO_ENDPOINT}/actions/variables/DEPENDENCY_REVIEW_ENABLED`) {
           return { name: "DEPENDENCY_REVIEW_ENABLED", value: "true" };
@@ -555,6 +618,209 @@ describe("GitHub provisioning", () => {
       description: expect.stringContaining("successful CodeQL analysis for every configured language")
     }));
     expect(actions).not.toContainEqual(expect.objectContaining({ id: "security-baseline-sync" }));
+  });
+
+  it("requires matching default-setup analyses and actual hosted jobs on the same branch head", async () => {
+    const { rows, setup, jobs, verdict: securityPlan } = defaultScanningFixture();
+    expect(await securityPlan()).toBe("security-baseline-sync");
+    jobs[0]!.runner_group_name = "Private fleet";
+    expect(await securityPlan()).toBe("security-baseline-unverified");
+    jobs[0]!.runner_group_name = "GitHub Actions";
+    jobs[0]!.completed_at = "2026-11-28T20:21:25Z";
+    expect(await securityPlan()).toBe("security-baseline-unverified");
+    jobs[0]!.completed_at = jobs[1]!.completed_at;
+    rows[0]!.commit_sha = "b".repeat(40);
+    expect(await securityPlan()).toBe("security-baseline-unverified");
+    rows[0]!.commit_sha = planHead;
+    rows[0]!.ref = "refs/pull/12/merge";
+    expect(await securityPlan()).toBe("security-baseline-unverified");
+    rows[0]!.ref = "refs/heads/main";
+    rows.unshift({ ...rows[0]!, error: "analysis failed", created_at: "2026-11-28T20:22:00Z" });
+    expect(await securityPlan()).toBe("security-baseline-unverified");
+    rows.shift();
+    setup.state = "not-configured";
+    expect(await securityPlan()).toBe("security-baseline-unverified");
+  });
+
+  it("chooses the most recently updated matching run even when a lower run ID was retried", async () => {
+    const f = defaultScanningFixture();
+    const retried = { ...f.run, id: 41, created_at: "2026-11-28T20:17:00Z", run_started_at: "2026-11-28T20:23:00Z",
+      updated_at: "2026-11-28T20:25:00Z", conclusion: "failure" };
+    f.runPage.workflow_runs.push(retried, { ...retried, id: 43, path: "dynamic/other-workflow" });
+    f.runPage.total_count = f.runPage.workflow_runs.length;
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    expect(f.seen).not.toContain(allJobsEndpoint(42));
+
+    retried.conclusion = "success";
+    for (const row of f.rows) row.created_at = "2026-11-28T20:24:30Z";
+    f.responses.set(allJobsEndpoint(41), { total_count: 2, jobs: f.jobs.map(job => ({
+      ...job, id: job.id + 100, run_id: 41, started_at: "2026-11-28T20:23:10Z", completed_at: "2026-11-28T20:24:55Z"
+    })) });
+    expect(await f.verdict()).toBe("security-baseline-sync");
+
+    f.run.status = "in_progress";
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    f.run.status = "completed";
+    f.run.updated_at = retried.updated_at;
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it("leaves a scan unverified when one language upload fits two default CodeQL runs on the same commit", async () => {
+    const f = defaultScanningFixture();
+    f.rows[1]!.created_at = "2026-11-28T20:22:08Z";
+    // Both runs could have uploaded Actions at 20:21:52. Only run 42 was still open for Python.
+    const earlier = { ...f.run, id: 41, created_at: "2026-11-28T20:17:00Z", run_started_at: "2026-11-28T20:20:30Z",
+      updated_at: "2026-11-28T20:21:55Z" };
+    f.runPage.workflow_runs.push(earlier);
+    f.runPage.total_count++;
+    f.responses.set(allJobsEndpoint(41), { total_count: 2, jobs: f.jobs.map(job => ({
+      ...job, id: job.id - 100, run_id: 41, started_at: "2026-11-28T20:20:35Z", completed_at: "2026-11-28T20:21:54Z"
+    })) });
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it.each([{ head_sha: "b".repeat(40) }, { head_branch: "other" }])(
+    "rejects an inconsistent head or branch in the filtered run list (%o)", async (changed) => {
+      const f = defaultScanningFixture();
+      f.runPage.workflow_runs.push({ ...f.run, ...changed, id: 43 });
+      f.runPage.total_count++;
+      expect(await f.verdict()).toBe("security-baseline-unverified");
+    }
+  );
+
+  it("reuses only the languages that were not rerun in a later attempt", async () => {
+    const f = defaultScanningFixture();
+    // GitHub's all-attempt listing can return this earlier successful Python job
+    // before the newer attempt. Actions was successful once and was not rerun.
+    const earlierPython = { ...f.jobs[1]!, id: 600, run_attempt: 1 };
+    f.jobs[0]!.run_attempt = 1;
+    f.jobs[1]!.started_at = "2026-11-28T20:25:00Z";
+    f.jobs[1]!.completed_at = "2026-11-28T20:25:55Z";
+    f.rows[1]!.created_at = "2026-11-28T20:25:20Z";
+    f.run.updated_at = "2026-11-28T20:26:00Z";
+    f.jobPage.jobs = [earlierPython, ...f.jobs];
+    f.jobPage.total_count = 3;
+    expect(await f.verdict()).toBe("security-baseline-sync");
+    expect(f.seen).toContain(allJobsEndpoint(42));
+
+    f.jobs[1]!.conclusion = "failure";
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    f.jobs[1]!.conclusion = "success";
+    f.rows[1]!.created_at = "2026-11-28T20:21:52Z";
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it.each([
+    ["private runner group with GitHub's display name", { runner_group_id: 3 }],
+    ["missing runner group ID", { runner_group_id: undefined }],
+    ["inconsistent hosted runner name and ID", { runner_name: "GitHub Actions 999" }],
+    ["missing numeric runner ID", { runner_id: undefined }],
+    ["self-hosted label", { labels: ["ubuntu-latest", "self-hosted"] }],
+    ["non-string label", { labels: [null] }]
+  ])("keeps %s unverified", async (_label, changes) => {
+    const f = defaultScanningFixture();
+    Object.assign(f.jobs[0]!, changes);
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it.each([{ run_attempt: 3 }, { run_id: 123 }, { head_sha: "b".repeat(40) }])(
+    "rejects a job outside the checked run, its attempts, or its commit (%o)", async (changed) => {
+      const f = defaultScanningFixture();
+      Object.assign(f.jobs[1]!, changed);
+      expect(await f.verdict()).toBe("security-baseline-unverified");
+    }
+  );
+
+  it("rejects ambiguous jobs for one language and a non-CodeQL analysis", async () => {
+    const f = defaultScanningFixture();
+    f.jobPage.jobs = [...f.jobs, { ...f.jobs[0]!, id: 656 }];
+    f.jobPage.total_count++;
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    f.jobPage.jobs = f.jobs;
+    f.jobPage.total_count = f.jobs.length;
+    f.rows[0]!.tool.name = "Other";
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it("checks the approved default-setup runner label on every language job", async () => {
+    const f = defaultScanningFixture();
+    f.setup.runner_type = "labeled";
+    f.setup.runner_label = "codeql-pool";
+    for (const job of f.jobs) job.labels.push("codeql-pool");
+    expect(await f.verdict()).toBe("security-baseline-sync");
+    f.jobs[1]!.labels = ["ubuntu-latest"];
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    f.setup.runner_label = null;
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it("reads complete run and all-attempt job lists across pages", async () => {
+    const f = defaultScanningFixture();
+    const otherRuns = Array.from({ length: 100 }, (_, i) => ({ ...f.run, id: 1000 + i, path: "dynamic/other" }));
+    const otherJobs = Array.from({ length: 99 }, (_, i) => ({ ...f.jobs[0]!, id: 2000 + i, name: `Other ${i}` }));
+    f.responses.set(defaultRunsEndpoint, { total_count: 101, workflow_runs: otherRuns });
+    f.responses.set(defaultRunsEndpoint + "&page=2", { total_count: 101, workflow_runs: [f.run] });
+    f.responses.set(allJobsEndpoint(42), { total_count: 101, jobs: [f.jobs[0]!, ...otherJobs] });
+    const secondJobPage = { total_count: 101, jobs: [f.jobs[1]!] };
+    f.responses.set(allJobsEndpoint(42) + "&page=2", secondJobPage);
+    expect(await f.verdict()).toBe("security-baseline-sync");
+
+    secondJobPage.total_count = 100;
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    secondJobPage.total_count = 101;
+    secondJobPage.jobs = [];
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it.each([
+    ["run list with no count", defaultRunsEndpoint, { workflow_runs: [] }],
+    ["run list with malformed records", defaultRunsEndpoint, { total_count: 1, workflow_runs: [null] }],
+    ["job list with no count", allJobsEndpoint(42), { jobs: [] }],
+    ["job list with malformed records", allJobsEndpoint(42), { total_count: 1, jobs: [null] }]
+  ])("returns an unverified plan for a %s", async (_reason, endpoint, page) => {
+    const f = defaultScanningFixture();
+    f.responses.set(endpoint as string, page);
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it("rejects invalid timestamps and nonunique IDs on otherwise valid run and job records", async () => {
+    const f = defaultScanningFixture();
+    const original = f.run.updated_at;
+    f.run.updated_at = "not a timestamp";
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+    f.run.updated_at = original;
+    f.jobs[1]!.id = f.jobs[0]!.id;
+    expect(await f.verdict()).toBe("security-baseline-unverified");
+  });
+
+  it("rejects stale or conflicting advanced-mode source evidence", async () => {
+    const row = analysis("javascript-typescript");
+    const setup = { state: "not-configured" };
+    const client = publicPlanClient(endpoint => {
+      if (endpoint === CODE_SCANNING_ENDPOINT) return [row];
+      if (endpoint.endsWith("/code-scanning/default-setup")) return setup;
+    });
+    const check = async () => (await planGitHub(publicManifest(), client as never))
+      .find(action => action.id.startsWith("security-baseline"))?.id;
+    expect(await check()).toBe("security-baseline");
+    row.analysis_key = "other.yml:upload";
+    row.category = `${advancedKey}/language:javascript-typescript`;
+    expect(await check()).toBe("security-baseline-unverified");
+    row.analysis_key = advancedKey;
+    row.commit_sha = "b".repeat(40);
+    expect(await check()).toBe("security-baseline-unverified");
+    row.commit_sha = planHead;
+    setup.state = "configured";
+    expect(await check()).toBe("security-baseline-unverified");
+  });
+
+  it("returns an unverified plan when the default setup response is null in advanced mode", async () => {
+    const client = publicPlanClient(endpoint => {
+      if (endpoint === CODE_SCANNING_ENDPOINT) return [analysis("javascript-typescript")];
+      if (endpoint.endsWith("/code-scanning/default-setup")) return null;
+    });
+    const actions = await planGitHub(publicManifest(), client as never);
+    expect(actions).toContainEqual(expect.objectContaining({ id: "security-baseline-unverified" }));
   });
 
   it("reports unavailable code scanning as unverified instead of aborting planning", async () => {

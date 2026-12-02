@@ -20,6 +20,8 @@ import {
 } from "./private-provenance-read.js";
 import { controlBase, controlDigest, controlHash, controlId, controlText, controlWire, parsePrivateControl,
   verifyPrivateControl, type PrivateControlKey } from "./private-provenance-control.js";
+import { NATIVE_REVIEW_MARKER } from "./private-provenance-native-contract.js";
+import { verifyNativeCaptureAdmission } from "./private-provenance-native-control.js";
 import { createPrivateCiphertextWriter, createPrivateCiphertextVerifier, type PrivateCaptureStorageIntent,
   type PrivateCiphertextStorage, type PrivateCiphertextInspection } from "./private-provenance-storage.js";
 import {
@@ -498,6 +500,20 @@ async function fresh(session: Session, signal: AbortSignal) {
   insist(!signal.aborted && !session.controller.signal.aborted && Date.now() < session.expires);
   await nativeContext(session, signal);
   return await pointer(session, signal);
+}
+/** Authenticate the local capture worker and verify the controller's record before accepting a producer submission. */
+export async function verifyPrivateRoleNativeCaptureAdmission(identity: PrivateRoleIdentity, bytes: Uint8Array,
+  signal?: AbortSignal) {
+  try {
+    const { session, binding } = payloadSession(identity, "capture");
+    insist(binding.nativeStage && bytes instanceof Uint8Array && bytes.byteLength > 0 && bytes.byteLength <= MAX_DOCUMENT);
+    const record = Buffer.from(bytes);
+    return await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      const current = await fresh(session, abortSignal);
+      insist(!abortSignal.aborted && Date.now() < session.expires);
+      return verifyNativeCaptureAdmission(record, current, new Date());
+    });
+  } catch { throw new PrivateIdentityError(); }
 }
 function clientKey(bytes: Uint8Array, keyArn: string) {
   const value = parseCanonical(bytes, PRIVATE_PROVENANCE_LIMITS.envelope, 5) as { header?: { kmsKeyArn?: unknown } };
@@ -1011,9 +1027,9 @@ export async function consumePrivateRequesterReadAdmission(
   } catch { throw new PrivateIdentityError(); }
 }
 
-function historicalReadKeys(binding: InstalledDeployment["binding"], purpose: "public-manifest" | "capture-receipt", at: number, now: number) {
+function historicalReadKeys(binding: InstalledDeployment["binding"], purpose: "public-manifest" | "capture-receipt", at: number, now: number, nativeStage = false) {
   insist(Number.isFinite(at) && at <= now);
-  return binding.keys.filter((key) => key.purpose === purpose && !key.revoked
+  return binding.keys.filter((key) => key.purpose === purpose && !key.revoked && (key.nativeStage === true) === nativeStage
     && Date.parse(key.notBefore) <= at && at < Date.parse(key.notAfter)).map((key) => key.publicJwk);
 }
 
@@ -1029,7 +1045,8 @@ function verifiedBrokerReceipt(payload: ReturnType<typeof payloadSession>, reque
   const publicSignedAt = Date.parse(publicEnvelope.signature.signedAt);
   const base = privateProvenanceBinding({
     signedPublicEnvelope: documents.signedPublicEnvelope, expected: { ...request.subject, runId: request.runId },
-    trustedPublicKeys: historicalReadKeys(binding, "public-manifest", publicSignedAt, now)
+    trustedPublicKeys: historicalReadKeys(binding, "public-manifest", publicSignedAt, now,
+      publicEnvelope.manifest.execution.workflow === NATIVE_REVIEW_MARKER)
   });
   const wire = parseCanonical(documents.receipt, PRIVATE_PROVENANCE_LIMITS.receipt, 5) as { payload?: unknown };
   const signedAt = Date.parse(receiptPayloadSchema.parse(wire?.payload).signedAt);

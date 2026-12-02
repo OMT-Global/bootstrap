@@ -1,9 +1,16 @@
 import { createPrivateKey, sign } from "node:crypto";
-import { describe, expect, it } from "vitest";
-import { generateProvenanceSigningKeyPair, provenanceSigningKeyFingerprint } from "../src/provenance.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPublicProvenance, generateProvenanceSigningKeyPair, provenanceSigningKeyFingerprint, signPublicProvenance } from "../src/provenance.js";
 import { controlHash, controlWire, type PrivateControlKey } from "../src/private-provenance-control.js";
 import { deploymentRolePurposes, inspectCurrentDeployment, inspectInstalledDeployment,
   verifyCurrentPointer, verifyInstalledDeployment, type DeploymentBootstrap } from "../src/private-provenance-deployment.js";
+import { NATIVE_ADMISSION, NATIVE_EXPORT, NATIVE_INTENT, NATIVE_REVIEW_MARKER, NATIVE_SIGNING_ROUTE,
+  NATIVE_STAGE, nativeDomains } from "../src/private-provenance-native-contract.js";
+import { verifyNativeCaptureAdmission, verifyNativeExportAuthorization, verifyNativeSigningIntent,
+  verifyNativeSigningResponse } from "../src/private-provenance-native-control.js";
+
+import { disposePrivateRoleIdentity, verifyPrivateRoleNativeCaptureAdmission } from "../src/private-provenance-identity.js";
+import { payloadHarness } from "./helpers/private-provenance-aws-fixture.js";
 
 const issuedAt = "2026-11-15T00:00:00.000Z";
 const validUntil = "2026-11-16T00:00:00.000Z";
@@ -66,8 +73,199 @@ function fixture() {
     epoch: binding.epoch, bindingSha256: controlHash(bytes), issuedAt: now.toISOString(), validUntil });
   const current = (payload = pointer(), installed = install()) => verifyCurrentPointer({ bytes: signed(payload),
     bucket: bootstrap.configBucket, key: bootstrap.configKey }, installed, now);
-  return { binding, bootstrap, rootKey, rootFingerprint, key, signed, install, pointer, current };
+  return { binding, bootstrap, rootKey, rootFingerprint, key, pairs, signed, install, pointer, current };
 }
+
+function nativeRecords(f: Pick<ReturnType<typeof fixture>, "binding" | "key" | "signed">) {
+  const controller = f.binding.workloads.find((w: any) => w.purpose === "controller");
+  controller.runnerClass = "self-hosted";
+  const signer = { ...controller, purpose: "native-public-signer", id: "worker-native-public-signer",
+    workflowRef: controller.workflowRef.replace("controller.yml", "native-signing.yml"),
+    signingKeyFingerprint: f.key("public-manifest"), transportKeyFingerprint: f.key("workload-transport") };
+  f.binding.keys.find((key: { fingerprint: string }) => key.fingerprint === signer.signingKeyFingerprint).nativeStage = true;
+  f.binding.workloads.push(signer);
+  f.binding.aws.roles.push({ purpose: signer.purpose, arn: "arn:aws:iam::123456789012:role/provenance/native-public-signer",
+    sessionSeconds: 900, oidcSubject: `repo:fixture/control:environment:production:job_workflow_ref:${signer.workflowRef}` });
+  f.binding.endpoints.push({ purpose: "native-public-signing", origin: "https://native-signing.invalid",
+    tlsSpkiSha256: "e".repeat(64), route: NATIVE_SIGNING_ROUTE });
+  const targetPolicy = { ref: "refs/tags/v1.0.0", commit: "2".repeat(40), sha256: "3".repeat(64), canonicalization: "legacy" };
+  const publisher = { workloadId: "worker-check-publisher", appId: "11", installationId: "22", actorId: "44",
+    workflowId: "55", workflowSha: "5".repeat(40) };
+  const reviewer = { principal: "native-reviewer", login: "fixture-review" };
+  f.binding.nativeStage = { contract: NATIVE_STAGE, capture: "required", controllerId: controller.id,
+    signerId: signer.id, controllerDomains: [...nativeDomains], reviewer, targets: [{ repositoryId: "123", targetPolicy, publisher }] };
+  const operation = { configEpoch: 4, nativeStageContractId: NATIVE_STAGE, controllerId: controller.id,
+    operationId: "6".repeat(64), operationContextSha256: "7".repeat(64), repositoryId: "123",
+    subject: { repository: "fixture/control", commitSha: "8".repeat(40) }, baseSha: "9".repeat(40), branch: "refs/heads/codex/adapter",
+    controllerCommit: "1".repeat(40), controllerProjectionDigest: "1".repeat(64), targetPolicy,
+    nativeCompletionSha256: "2".repeat(64), controllerRun: { id: "100", attempt: 2, workflowSha: controller.workflowSha },
+    runId: "gh-100-2", issuedAt: now.toISOString(), expiresAt: "2026-11-15T01:05:00.000Z" };
+  const manifest = createPublicProvenance({ runId: operation.runId, subject: { ...operation.subject, ref: operation.branch },
+    execution: { workflow: NATIVE_REVIEW_MARKER, createdAt: operation.issuedAt }, reviewers: [{ login: reviewer.login, state: "approved" }],
+    metadata: { policy: targetPolicy.sha256 } });
+  const intent = { ...controlBase(NATIVE_INTENT), ...operation, intentId: "intent-1", plannedNativeAdmissionId: "admission-1",
+    recipientNativeSignerId: signer.id, effect: "sign-and-private-queue", manifest, manifestSha256: controlHash(controlWire(manifest)) };
+  const admission = { ...controlBase(NATIVE_ADMISSION), ...operation, admissionId: "admission-1", recipientCaptureId: "worker-capture",
+    producerId: "producer", categoryPolicyId: "summary-v1", generator: { commit: "1".repeat(40), sourceSha256: "1".repeat(64) },
+    governingIssue: { repositoryId: "123", number: 62 }, nativeReview: { ...reviewer, helperSha256: "c".repeat(64),
+      model: "gpt-6.1-sol", profile: "fleet-native-sol-high-v1", reportSha256: "d".repeat(64), statusSha256: "e".repeat(64),
+      execution: "distinct", githubApproval: "not-issued" }, publicEnvelopeSha256: "0".repeat(64) };
+  const authorization = { ...controlBase(NATIVE_EXPORT), ...operation, authorizationId: "authorization-1", publisher,
+    admission: { domain: NATIVE_ADMISSION, id: admission.admissionId, sha256: "6".repeat(64) }, receiptSha256: "7".repeat(64),
+    captureControlSha256: "8".repeat(64), publicEnvelopeSha256: admission.publicEnvelopeSha256,
+    publicKeyFingerprint: signer.signingKeyFingerprint, publicReadyVersionId: "v/5?opaque+literal", correlationNonce: "N".repeat(32) };
+  const signController = (payload: unknown) => f.signed(payload, controller.signingKeyFingerprint);
+  return { controller, signer, manifest, intent, admission, authorization, signController };
+}
+
+function nativeFixture() {
+  const f = fixture();
+  const records = nativeRecords(f);
+  const forRole = (purpose: DeploymentBootstrap["workloadPurpose"]) => {
+    const workload = f.binding.workloads.find((w: any) => w.purpose === purpose);
+    const role = f.binding.aws.roles.find((r: any) => r.purpose === purpose);
+    const installed = verifyInstalledDeployment(f.signed(f.binding), { ...f.bootstrap, workloadId: workload.id,
+      workloadPurpose: purpose, roleArn: role.arn, oidcSubject: role.oidcSubject }, now);
+    return f.current(f.pointer(), installed);
+  };
+  return { ...f, ...records, forRole };
+}
+
+describe("native prepublication control", () => {
+  it("requires separate root-enrolled role, route and signing key without changing existing enrollment", () => {
+    const f = nativeFixture();
+    const current = f.forRole("native-public-signer");
+    expect(current.installed.keys.find((key) => key.ownerId === f.signer.id && key.purpose === "public-manifest")?.fingerprint)
+      .toBe(f.signer.signingKeyFingerprint);
+    const prSigner = f.binding.workloads.find((w: any) => w.purpose === "public-signer");
+    expect(prSigner.signingKeyFingerprint).not.toBe(f.signer.signingKeyFingerprint);
+    delete f.binding.nativeStage;
+    denied(() => f.install());
+  });
+
+  it.each([
+    ["same semantic key", (f: ReturnType<typeof nativeFixture>) => {
+      f.signer.signingKeyFingerprint = f.binding.workloads.find((w: any) => w.purpose === "public-signer").signingKeyFingerprint;
+    }],
+    ["unmarked native signing key", (f: ReturnType<typeof nativeFixture>) => {
+      delete f.binding.keys.find((key: any) => key.fingerprint === f.signer.signingKeyFingerprint).nativeStage;
+    }],
+    ["native-marked GitHub signing key", (f: ReturnType<typeof nativeFixture>) => {
+      const prSigner = f.binding.workloads.find((worker: any) => worker.purpose === "public-signer");
+      f.binding.keys.find((key: any) => key.fingerprint === prSigner.signingKeyFingerprint).nativeStage = true;
+    }],
+    ["arbitrary signing route", (f: ReturnType<typeof nativeFixture>) => { f.binding.endpoints.at(-1).route = "/capture"; }],
+    ["partial controller domains", (f: ReturnType<typeof nativeFixture>) => { f.binding.nativeStage.controllerDomains.pop(); }],
+    ["duplicate target", (f: ReturnType<typeof nativeFixture>) => { f.binding.nativeStage.targets.push(f.binding.nativeStage.targets[0]); }],
+    ["non-native controller runner", (f: ReturnType<typeof nativeFixture>) => { f.controller.runnerClass = "github-hosted"; }]
+  ])("refuses %s enrollment", (_case, edit) => {
+    const f = nativeFixture(); edit(f); denied(() => f.install());
+  });
+
+  it("separates recipient roles and admits only the controller's exact stage and target pin", () => {
+    const f = nativeFixture();
+    const current = f.forRole("native-public-signer");
+    const bytes = f.signController(f.intent);
+    expect(verifyNativeSigningIntent(bytes, current, now).sha256).toBe(controlHash(bytes));
+    denied(() => verifyNativeSigningIntent(bytes, f.forRole("public-signer"), now));
+    denied(() => verifyNativeSigningIntent(bytes, { ...current }, now));
+    denied(() => verifyNativeSigningIntent(f.signed(f.intent, f.signer.signingKeyFingerprint), current, now));
+    denied(() => verifyNativeSigningIntent(f.signController({ ...f.intent, repositoryId: "999" }), current, now));
+    denied(() => verifyNativeSigningIntent(f.signController({ ...f.intent, targetPolicy: { ...f.intent.targetPolicy, sha256: "a".repeat(64) } }), current, now));
+    denied(() => verifyNativeSigningIntent(bytes, current, new Date(f.intent.expiresAt)));
+    denied(() => verifyNativeSigningIntent(f.signController({ ...f.intent, expiresAt: "2026-11-15T01:05:00.001Z" }), current, now));
+    denied(() => verifyNativeSigningIntent(f.signController({ ...f.intent, runId: "gh-100-3" }), current, now));
+  });
+
+  it("checks the fixed endpoint's returned envelope against the original intent and isolated signer", () => {
+    const f = nativeFixture();
+    const current = f.forRole("controller");
+    const bytes = f.signController(f.intent);
+    const makeResponse = (manifest: typeof f.manifest, key: string) => {
+      const envelope = signPublicProvenance(manifest, { privateKey: f.pairs.get(key)!.privateKey, signedAt: now.toISOString() });
+      return { intentSha256: controlHash(bytes), envelope, publicEnvelopeSha256: controlHash(controlWire(envelope)),
+        publicReadyVersionId: f.authorization.publicReadyVersionId };
+    };
+    const response = makeResponse(f.manifest, f.signer.signingKeyFingerprint);
+    expect(verifyNativeSigningResponse(controlWire(response), bytes, current, now)).toEqual(response);
+    const prSigner = f.binding.workloads.find((w: any) => w.purpose === "public-signer");
+    denied(() => verifyNativeSigningResponse(controlWire(makeResponse(f.manifest, prSigner.signingKeyFingerprint)), bytes, current, now));
+    denied(() => verifyNativeSigningResponse(controlWire(makeResponse({ ...f.manifest, runId: "gh-100-3" }, f.signer.signingKeyFingerprint)), bytes, current, now));
+    denied(() => verifyNativeSigningResponse(controlWire({ ...response, intentSha256: "4".repeat(64) }), bytes, current, now));
+  });
+
+  it("keeps native capture and export signatures separate from PR capture and each other", () => {
+    const f = nativeFixture();
+    const capture = f.forRole("capture");
+    const publisher = f.forRole("check-publisher");
+    const admission = f.signController(f.admission);
+    const authorization = f.signController(f.authorization);
+    expect(verifyNativeCaptureAdmission(admission, capture, now).payload.nativeReview.githubApproval).toBe("not-issued");
+    expect(verifyNativeExportAuthorization(authorization, publisher, now).payload.publicReadyVersionId).toBe("v/5?opaque+literal");
+    denied(() => verifyNativeSigningIntent(admission, f.forRole("native-public-signer"), now));
+    denied(() => verifyNativeExportAuthorization(admission, publisher, now));
+    denied(() => verifyNativeCaptureAdmission(authorization, capture, now));
+    denied(() => verifyNativeCaptureAdmission(f.signController({ ...f.admission, prNumber: 7 }), capture, now));
+    denied(() => verifyNativeCaptureAdmission(f.signController({ ...f.admission, domain: "bootstrap-capture-admission" }), capture, now));
+    denied(() => verifyNativeCaptureAdmission(f.signController({ ...f.admission, producerId: "requester" }), capture, now));
+    denied(() => verifyNativeExportAuthorization(f.signController({ ...f.authorization,
+      publisher: { ...f.authorization.publisher, workflowId: "999" } }), publisher, now));
+    denied(() => verifyNativeExportAuthorization(f.signController({ ...f.authorization,
+      publicReadyVersionId: "null" }), publisher, now));
+    denied(() => verifyNativeExportAuthorization(f.signController({ ...f.authorization,
+      publicReadyVersionId: "v\n5" }), publisher, now));
+  });
+});
+
+describe("native capture admission through the enrolled worker", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now); });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); });
+
+  async function enrolledWorker(purpose: "capture" | "read-broker" = "capture") {
+    let records!: ReturnType<typeof nativeRecords>;
+    const host = await payloadHarness(purpose, undefined, (f) => { records = nativeRecords(f); });
+    return { host, records, identity: await host.start() };
+  }
+
+  it("verifies the signed record on a freshly observed capture job and root-signed S3 pointer", async () => {
+    const { host, records, identity } = await enrolledWorker();
+    const original = records.signController(records.admission);
+    const submitted = Buffer.from(original);
+    const readsBefore = host.s3Calls.length;
+    try {
+      const verified = verifyPrivateRoleNativeCaptureAdmission(identity, submitted);
+      submitted.fill(0);
+      expect(await verified).toMatchObject({ sha256: controlHash(original), ownerId: records.controller.id,
+        payload: { admissionId: records.admission.admissionId, recipientCaptureId: identity.workloadId } });
+      expect(host.s3Calls.slice(readsBefore).map((request) => [request.kind, request.input.Bucket, request.input.Key]))
+        .toEqual([["GetObjectCommand", "fabricated-config", "config/active.json"]]);
+      expect(host.stsCalls).toHaveLength(1);
+    } finally { disposePrivateRoleIdentity(identity); }
+  });
+
+  it("requires current configuration and the enrolled controller signature without touching private objects", async () => {
+    const { host, records, identity } = await enrolledWorker();
+    const submitted = records.signController(records.admission);
+    try {
+      await expect(verifyPrivateRoleNativeCaptureAdmission(identity, host.f.signed(records.admission)))
+        .rejects.toThrow("Private provenance identity unavailable or invalid.");
+      host.setPointer({ ...host.f.pointer(), epoch: host.installed.binding.epoch + 1 });
+      await expect(verifyPrivateRoleNativeCaptureAdmission(identity, submitted))
+        .rejects.toThrow("Private provenance identity unavailable or invalid.");
+      expect(host.s3Calls.every((request) => request.kind === "GetObjectCommand" && request.input.Bucket === "fabricated-config")).toBe(true);
+    } finally { disposePrivateRoleIdentity(identity); }
+  });
+
+  it("rejects a different workload before looking up the active configuration", async () => {
+    const { host, records, identity } = await enrolledWorker("read-broker");
+    const readsBefore = host.s3Calls.length;
+    try {
+      await expect(verifyPrivateRoleNativeCaptureAdmission(identity, records.signController(records.admission)))
+        .rejects.toThrow("Private provenance identity unavailable or invalid.");
+      expect(host.s3Calls).toHaveLength(readsBefore);
+    } finally { disposePrivateRoleIdentity(identity); }
+  });
+});
 
 describe("installed private deployment authority", () => {
   it("verifies the complete role registry and returns immutable owned evidence", () => {

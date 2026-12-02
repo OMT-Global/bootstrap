@@ -64,10 +64,14 @@ export function planFleetPolicyUpgrades(candidates: FleetUpgradeCandidate[]): Fl
       if (knownPilot?.outcome === "failed" || (role === "pilot" && candidate.pilotOutcome === "failed")) return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} pilot failed; stop this batch until remediation is recorded.` };
       if (role === "batch" && knownPilot?.outcome !== "passed") return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} pilot has not passed; record a passing representative pilot before rolling this class forward.` };
       if (role === "batch" && knownPilot?.target !== target) return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} pilot passed for a different target; prepare a separate class pilot for this target.` };
-      if (candidate.exceptionId) return { ...candidate, risk, role, status: "review-required", reason: `Exception ${candidate.exceptionId} requires human review before a fleet upgrade PR.` };
-      if (risk === "major") return { ...candidate, risk, role, status: "review-required", reason: "Major upgrades require notification and an accepted ADR before opening a PR." };
-      if (risk === "minor") return { ...candidate, risk, role, status: "review-required", reason: "Minor upgrades require independent review before merge." };
-      if (role === "pilot" && (candidate.pilotOutcome ?? "pending") !== "passed") return { ...candidate, risk, role, status: "review-required", reason: "Record a passing representative pilot before rolling this class forward." };
+      const requirements: string[] = [];
+      if (candidate.exceptionId) requirements.push(`Exception ${candidate.exceptionId} requires human review before a fleet upgrade PR.`);
+      if (risk === "major") requirements.push("Major upgrades require notification and an accepted ADR before opening a PR and independent review before merge.");
+      if (risk === "minor") requirements.push("Minor upgrades require independent review before merge.");
+      if (role === "pilot" && candidate.pilotOutcome !== "passed") {
+        requirements.push("Record a passing representative pilot before rolling this class forward.");
+      }
+      if (requirements.length) return { ...candidate, risk, role, status: "review-required", reason: requirements.join(" ") };
       return { ...candidate, risk, role, status: "eligible", reason: "Patch upgrade is eligible after the representative class pilot passed." };
     });
 }

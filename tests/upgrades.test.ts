@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import { classifyPolicyUpgrade, planFleetPolicyUpgrades } from "../src/upgrades.js";
 
@@ -106,7 +109,7 @@ process.stdout.write(JSON.stringify(planFleetPolicyUpgrades(entries).map(({repo,
   });
 
   it.each([
-    ["9007199254740992.0.0", "9007199254740993.0.0", "major", "Major upgrades require notification and an accepted ADR before opening a PR."],
+    ["9007199254740992.0.0", "9007199254740993.0.0", "major", "Major upgrades require notification and an accepted ADR before opening a PR and independent review before merge."],
     ["1.9007199254740992.0", "1.9007199254740993.0", "minor", "Minor upgrades require independent review before merge."]
   ])("keeps review gates for large exact %s → %s upgrades", (currentPolicy, targetPolicy, risk, reason) => {
     const [entry] = planFleetPolicyUpgrades([
@@ -158,6 +161,39 @@ process.stdout.write(JSON.stringify(planFleetPolicyUpgrades(entries).map(({repo,
     ]);
 
     expect(plan.map((entry) => entry.status)).toEqual(["review-required", "review-required", "review-required"]);
+  });
+
+  it("reports cumulative review requirements in the human and JSON upgrade plans", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "bootstrap-fleet-plan-"));
+    try {
+      const input = path.join(directory, "inventory.json");
+      writeFileSync(input, JSON.stringify([
+        { repo: "acme/major", repoClass: "service", currentPolicy: "1.0.0", targetPolicy: "2.0.0", exceptionId: "EX-1" },
+        { repo: "acme/next", repoClass: "service", currentPolicy: "1.0.0", targetPolicy: "2.0.0", exceptionId: "EX-2" },
+        { repo: "acme/minor", repoClass: "cli", currentPolicy: "1.0.0", targetPolicy: "1.1.0", exceptionId: "EX-3", pilotOutcome: "passed" }
+      ]));
+      const args = ["--import", "tsx", "src/cli.ts", "upgrade-plan", "--input", input];
+      const rows: ReturnType<typeof planFleetPolicyUpgrades> = JSON.parse(execFileSync(process.execPath, [...args, "--json"], { encoding: "utf8" }));
+      const lines = execFileSync(process.execPath, args, { encoding: "utf8" }).trimEnd().split("\n");
+      const major = rows.find(row => row.repo === "acme/major")!;
+      const minor = rows.find(row => row.repo === "acme/minor")!;
+      const batch = rows.find(row => row.repo === "acme/next")!;
+      expect(major).toMatchObject({ status: "review-required", role: "pilot", risk: "major" });
+      expect(major.reason).toContain("Exception EX-1 requires human review");
+      expect(major.reason).toContain("notification and an accepted ADR");
+      expect(major.reason).toContain("independent review before merge");
+      expect(major.reason).toContain("passing representative pilot");
+      expect(minor).toMatchObject({ status: "review-required", role: "pilot", risk: "minor" });
+      expect(minor.reason).toContain("Exception EX-3 requires human review");
+      expect(minor.reason).toContain("independent review");
+      expect(minor.reason).not.toContain("passing representative pilot");
+      expect(batch).toMatchObject({ status: "blocked", role: "batch", reason: expect.stringContaining("service pilot has not passed") });
+      for (const row of [major, minor, batch]) {
+        expect(lines.find(line => line.includes(`] ${row.repo} (`))).toContain(row.reason);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it.each([undefined, "pending"] as const)("blocks the class batch while its pilot outcome is %s", (pilotOutcome) => {

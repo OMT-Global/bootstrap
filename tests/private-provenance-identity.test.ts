@@ -1,4 +1,4 @@
-import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, sign } from "node:crypto";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { STSClient } from "@aws-sdk/client-sts";
@@ -8,20 +8,12 @@ import { containsCredential, provenanceSigningKeyFingerprint, type ProvenanceSig
 import { controlHash, controlWire, type PrivateControlKey } from "../src/private-provenance-control.js";
 import { deploymentRolePurposes, verifyCurrentPointer, verifyInstalledDeployment, type DeploymentBootstrap } from "../src/private-provenance-deployment.js";
 import { establishPrivateRoleIdentity, refreshPrivateRoleIdentity, disposePrivateRoleIdentity } from "../src/private-provenance-identity.js";
+import { fixtureSigningKey } from "./helpers/provenance-fixture-signing-key.js";
 
 const issuedAt = "2026-11-15T00:00:00.000Z";
 const validUntil = "2026-11-16T00:00:00.000Z";
 const now = new Date("2026-11-15T01:00:00.000Z");
 const controlBase = (domain: string) => ({ domain, version: 1, canonicalization: "sorted-json-v1" });
-
-// A random encoded public key can resemble a credential and change which validation a test exercises.
-function fixtureSigningKey(label: string): ProvenanceSigningKeyPair {
-  const seed = createHash("sha256").update(label).digest();
-  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
-  const key = createPrivateKey({ key: Buffer.concat([pkcs8Prefix, seed]), format: "der", type: "pkcs8" });
-  const publicJwk = createPublicKey(key).export({ format: "jwk" });
-  return { publicKey: { kty: "OKP", crv: "Ed25519", x: publicJwk.x! }, privateKey: key.export({ format: "jwk" }) };
-}
 
 function fixture() {
   const pairs = new Map<string, ProvenanceSigningKeyPair>();

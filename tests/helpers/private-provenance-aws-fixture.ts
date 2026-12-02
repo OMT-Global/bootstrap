@@ -4,10 +4,11 @@ import { vi } from "vitest";
 import { STSClient } from "@aws-sdk/client-sts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { generateProvenanceSigningKeyPair, provenanceSigningKeyFingerprint } from "../../src/provenance.js";
+import { provenanceSigningKeyFingerprint, type ProvenanceSigningKeyPair } from "../../src/provenance.js";
 import { controlHash, controlWire, type PrivateControlKey } from "../../src/private-provenance-control.js";
 import { deploymentRolePurposes, verifyCurrentPointer, verifyInstalledDeployment, type DeploymentBootstrap } from "../../src/private-provenance-deployment.js";
 import { establishPrivateRoleIdentity } from "../../src/private-provenance-identity.js";
+import { fixtureSigningKey } from "./provenance-fixture-signing-key.js";
 
 const issuedAt = "2026-11-15T00:00:00.000Z";
 const validUntil = "2026-11-16T00:00:00.000Z";
@@ -16,10 +17,10 @@ const controlBase = (domain: string) => ({ domain, version: 1, canonicalization:
 
 type Purpose = typeof deploymentRolePurposes[number];
 function fixture(purpose: Purpose) {
-  const pairs = new Map<string, ReturnType<typeof generateProvenanceSigningKeyPair>>();
+  const pairs = new Map<string, ProvenanceSigningKeyPair>();
   const keys: any[] = [];
   function key(purpose: string) {
-    const pair = generateProvenanceSigningKeyPair();
+    const pair = fixtureSigningKey(`fabricated bootstrap AWS fixture slot ${pairs.size}`);
     const fingerprint = provenanceSigningKeyFingerprint(pair.publicKey);
     pairs.set(fingerprint, pair);
     keys.push({ purpose, fingerprint, publicJwk: pair.publicKey, notBefore: issuedAt,

@@ -19,6 +19,14 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now)
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describe("fixed AWS private payload operations", () => {
+  it("recreates the same fabricated deployment with distinct enrolled keys", async () => {
+    const first = await payloadHarness();
+    const second = await payloadHarness();
+    const fingerprints = first.installed.binding.keys.map((key) => key.fingerprint);
+    expect(new Set(fingerprints).size).toBe(fingerprints.length);
+    expect(second.installed.bindingSha256).toBe(first.installed.bindingSha256);
+  });
+
   it("binds a write to a separately scoped owned session and only returns an unverified locator", async () => {
     const h = await payloadHarness(); const identity = await h.start();
     expect(await putPrivateRoleCiphertext(identity, h.bytes, intent)).toEqual(h.storage);

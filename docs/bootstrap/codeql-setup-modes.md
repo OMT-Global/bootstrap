@@ -17,6 +17,12 @@ GitHub owns native default-setup triggers. Their successful coverage and hosted 
 
 `actions` is supported here only for default setup. Advanced mode retains its existing supported language matrix and checks. An unexpected advanced CodeQL job remains blocking in default mode. Choosing default mode omits only that job: dependency-review activation, SBOM artifacts, trusted events, fork isolation, secret exclusion, private reporting, and the other capability observations remain required.
 
+### Checking the live plan
+
+`bootstrap plan` reads the current default branch and the latest CodeQL analysis for each declared language. It recognizes both the separate workflow key and language category returned by GitHub and the older combined category. In default mode it also checks the most recently updated native CodeQL run, including earlier successful language jobs that GitHub retained during a partial retry.
+
+The planner can identify GitHub's standard hosted runners from the job's runner and group IDs and names. A labeled setup also needs its configured label on the job. A runner the planner cannot identify, an unfinished scan, overlapping runs that could have produced the same upload, or incomplete API results leave scanning unverified. The plan reads at most 100 recent analyses and 1,000 matching run or job records per list. `conform` continues to use the operator's capability snapshot. [GitHub workflow jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
+
 Supply a `code-scanning` observation through the existing capability snapshot. The following shows the required positive shape, not evidence that any live repository has passed:
 
 ```json

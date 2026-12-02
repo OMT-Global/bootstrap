@@ -1,4 +1,6 @@
 import { mkdtemp, mkdir, readFile, writeFile, appendFile, chmod, rm, access } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { setTimeout as realDelay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -54,10 +56,11 @@ const cfg=JSON.parse(fs.readFileSync(${JSON.stringify(config)},'utf8'));
 const args=process.argv.slice(6), command=args[0], name=args.includes('--name')?args[args.indexOf('--name')+1]:args.at(-1);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args,environment:process.env,cwd:process.cwd()})+'\\n');
 const phase=String(name).split('-').at(-1);
+function signalHeldPhase() { fs.writeFileSync(${JSON.stringify(directory)}+'/held-'+command+'-'+phase,''); }
 function proceed() {
   if(cfg.cleanupFailure && ((command==='rm')||(command==='volume'&&args[1]==='rm'))) process.exit(28);
   if(cfg.failAt===command || cfg.failAt===command+':'+phase) process.exit(23);
-  if(cfg.hangAt===command+':'+phase) setInterval(()=>{},1000);
+  if(cfg.hangAt===command+':'+phase) { setInterval(()=>{},1000); signalHeldPhase(); }
   else if(command==='version' || command==='image') console.log(cfg.platform||'linux/amd64');
   else if(command==='start' && phase==='prepare') console.log(JSON.stringify(cfg.invalidEvidence?{}:{tree:'b'.repeat(40),tools:{bash:'GNU bash',git:'git',python:'Python 3',node:'v24.0.0',npm:'11',...(cfg.missingJq?{}:{jq:'jq-1.6'})}}));
   else if(command==='start' && ['check','hook'].includes(phase) && cfg.excessiveOutput) process.stdout.write('x'.repeat(9*1024*1024));
@@ -73,6 +76,7 @@ function proceed() {
 }
 if(cfg.holdCleanup && command==='rm' && phase==='storage') {
   const waiting=setInterval(()=>{if(fs.existsSync(${JSON.stringify(path.join(directory, "release-cleanup"))})){clearInterval(waiting);proceed();}},10);
+  signalHeldPhase();
 } else proceed();
 `);
   await chmod(executable, 0o755);
@@ -82,11 +86,25 @@ if(cfg.holdCleanup && command==='rm' && phase==='storage') {
   const journal = () => readFile(log, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
   const parse = (text: string) => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
   const calls = async () => parse(await journal());
-  return { directory, releaseCleanup: () => writeFile(path.join(directory, "release-cleanup"), "released"), calls,
-    pollCalls: async () => {
-      // A child append can be observed before its final newline; completed records still parse strictly.
-      const text = await journal(); return parse(text.slice(0, text.lastIndexOf("\n") + 1));
-    } };
+  async function waitForPhase(phase: "start-check" | "rm-storage", operation: Promise<unknown>): Promise<void> {
+    const marker = path.join(directory, `held-${phase}`);
+    const stop = new AbortController();
+    async function waitForMarker() {
+      // The child leaves this file in place. Check its existence without reading an in-flight journal or advancing the validator's timers.
+      const until = performance.now() + 10_000;
+      do {
+        if (statSync(marker, { throwIfNoEntry: false })?.isFile()) return;
+        await realDelay(50, undefined, { signal: stop.signal });
+      } while (performance.now() < until);
+      throw new Error(`Fake Docker did not reach ${phase} within 10s`);
+    }
+    try {
+      await Promise.race([waitForMarker(), operation.then(() => { throw new Error(`Validation completed before fake Docker reached ${phase}`); })]);
+    } finally {
+      stop.abort();
+    }
+  }
+  return { directory, releaseCleanup: () => writeFile(path.join(directory, "release-cleanup"), "released"), calls, waitForPhase };
 }
 afterEach(async () => {
   Object.defineProperty(process, "platform", platform); Object.defineProperty(process, "arch", architecture);
@@ -98,21 +116,23 @@ afterEach(async () => {
 });
 
 describe("isolated Docker supervisor lifecycle (controlled CLI, not confinement proof)", () => {
-  it("waits for newline-complete journal records during polling and parses final records strictly", async () => {
+  it("parses completed journal records strictly", async () => {
     const fake = await fakeDocker(); const log = path.join(fake.directory, "calls.jsonl");
     const first = { args: ["version"] }, second = { args: ["rm", "--force", "synthetic-storage"] };
     const record = JSON.stringify(second), boundary = record.indexOf("synthetic-storage") + 5;
     await writeFile(log, `${JSON.stringify(first)}\n${record.slice(0, boundary)}`);
     await expect(fake.calls()).rejects.toBeInstanceOf(SyntaxError);
-    await expect(fake.pollCalls()).resolves.toEqual([first]);
     await appendFile(log, record.slice(boundary));
-    await expect(fake.pollCalls()).resolves.toEqual([first]);
     await appendFile(log, "\n");
-    await expect(fake.pollCalls()).resolves.toEqual([first, second]);
     await expect(fake.calls()).resolves.toEqual([first, second]);
     await appendFile(log, '{"args":}\n');
-    await expect(fake.pollCalls()).rejects.toBeInstanceOf(SyntaxError);
     await expect(fake.calls()).rejects.toBeInstanceOf(SyntaxError);
+  });
+  it("reports the validation outcome when the child never reaches its held phase", async () => {
+    const fake = await fakeDocker();
+    const failure = new Error("fixture validation failed");
+    await expect(fake.waitForPhase("start-check", Promise.reject(failure))).rejects.toBe(failure);
+    await expect(fake.waitForPhase("rm-storage", Promise.resolve())).rejects.toThrow("Validation completed before fake Docker reached rm-storage");
   });
   it("constructs a fixed confined profile and separately validates a declared hook", async () => {
     const fake = await fakeDocker(); process.env.BOOTSTRAP_SYNTHETIC_OPERATOR_CANARY = "fixture-only";
@@ -342,33 +362,27 @@ describe("isolated Docker supervisor lifecycle (controlled CLI, not confinement 
   it("kills the active client and removes the actual named resource on cancellation", async () => {
     const fake = await fakeDocker({ hangAt: "start:check" }); const controller = new AbortController();
     const operation = validateIsolatedNode(fixture(), { signal: controller.signal });
-    for (let attempt = 0; attempt < 200; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      if ((await fake.pollCalls()).some(({ args }) => args[0] === "start" && args.at(-1).endsWith("-check"))) break;
-    }
-    controller.abort(); await expect(operation).rejects.toThrow("cancelled");
-    const calls = await fake.calls();
-    expect(calls.some(({ args }) => args[0] === "rm" && args.at(-1).endsWith("-check"))).toBe(true);
-    expect(calls.filter(({ args }) => args[0] === "volume" && args[1] === "rm")).toHaveLength(3);
+    try {
+      await fake.waitForPhase("start-check", operation);
+      controller.abort(); await expect(operation).rejects.toThrow("cancelled");
+      const calls = await fake.calls();
+      const attached = calls.find(({ args }) => args[0] === "start" && args.at(-1).endsWith("-check"));
+      expect(attached).toBeDefined();
+      const removed = calls.filter(({ args }) => args[0] === "rm").map(({ args }) => args.at(-1));
+      expect(removed).toContain(attached.args.at(-1));
+      expect(calls.filter(({ args }) => args[0] === "volume" && args[1] === "rm")).toHaveLength(3);
+    } finally { controller.abort(); await Promise.allSettled([operation]); }
   });
   it("enforces its own phase deadline and still removes the named container", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fake = await fakeDocker({ hangAt: "start:check" }); const controller = new AbortController();
-    const operation = validateIsolatedNode(fixture(), { signal: controller.signal }).then(() => ({ passed: true, error: undefined }), (error: unknown) => ({ passed: false, error }));
+    const operation = validateIsolatedNode(fixture(), { signal: controller.signal });
     try {
-      let attached = false; const until = Date.now() + 5000;
-      while (Date.now() < until) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        attached = (await fake.pollCalls()).some(({ args }) => args[0] === "start" && args.at(-1).endsWith("-check"));
-        if (attached) break;
-      }
-      expect(attached).toBe(true);
+      await fake.waitForPhase("start-check", operation);
       await vi.advanceTimersByTimeAsync(ISOLATION_LIMITS.phaseMs);
-      const outcome = await operation;
-      expect(outcome.passed).toBe(false); expect(outcome.error).toBeInstanceOf(Error);
-      expect((outcome.error as Error).message).toContain("timed out");
+      await expect(operation).rejects.toThrow("timed out");
       expect((await fake.calls()).some(({ args }) => args[0] === "rm" && args.at(-1).endsWith("-check"))).toBe(true);
-    } finally { controller.abort(); vi.useRealTimers(); await operation; }
+    } finally { controller.abort(); vi.useRealTimers(); await Promise.allSettled([operation]); }
   }, 15_000);
   it("enforces its whole-operation deadline while a Docker client is active", async () => {
     const schedule = globalThis.setTimeout;
@@ -380,27 +394,19 @@ describe("isolated Docker supervisor lifecycle (controlled CLI, not confinement 
       return schedule(callback, delay, ...args);
     }) as typeof setTimeout);
     const fake = await fakeDocker({ hangAt: "start:check" }); const controller = new AbortController();
-    const operation = validateIsolatedNode(fixture(), { signal: controller.signal })
-      .then(() => ({ passed: true, error: undefined }), (error: unknown) => ({ passed: false, error }));
+    const operation = validateIsolatedNode(fixture(), { signal: controller.signal });
     try {
-      let attached = false; const until = performance.now() + 5000;
-      while (performance.now() < until) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        attached = (await fake.pollCalls()).some(({ args }) => args[0] === "start" && args.at(-1).endsWith("-check"));
-        if (attached) break;
-      }
-      expect(attached).toBe(true); expect(wholeDelays).toHaveLength(1);
+      await fake.waitForPhase("start-check", operation);
+      expect(wholeDelays).toHaveLength(1);
       expect(wholeDelays[0]).toBeGreaterThan(ISOLATION_LIMITS.operationMs - 1000);
       expect(wholeDelays[0]).toBeLessThanOrEqual(ISOLATION_LIMITS.operationMs);
       expect(expire).toBeTypeOf("function"); expire!();
-      const result = await operation;
-      expect(result.passed).toBe(false); expect(result.error).toBeInstanceOf(Error);
-      expect((result.error as Error).message).toMatch(/operation.*timed out/i);
+      await expect(operation).rejects.toThrow(/operation.*timed out/i);
       const calls = await fake.calls();
       expect(calls.some(({ args }) => args[0] === "rm" && args.at(-1).endsWith("-check"))).toBe(true);
       expect(calls.some(({ args }) => args[0] === "rm" && args.at(-1).endsWith("-storage"))).toBe(true);
       expect(calls.filter(({ args }) => args[0] === "volume" && args[1] === "rm")).toHaveLength(3);
-    } finally { controller.abort(); await operation; }
+    } finally { controller.abort(); await Promise.allSettled([operation]); }
   }, 15_000);
   it.each(["caller cancellation", "watchdog expiry", "elapsed deadline"] as const)("rejects %s during cleanup while attempting every removal", async (event) => {
     const schedule = globalThis.setTimeout, clear = globalThis.clearTimeout;
@@ -419,30 +425,22 @@ describe("isolated Docker supervisor lifecycle (controlled CLI, not confinement 
     const start = Date.now();
     const clock = event === "elapsed deadline" ? vi.spyOn(Date, "now").mockReturnValue(start) : undefined;
     const fake = await fakeDocker({ holdCleanup: true }); const controller = new AbortController();
-    const operation = validateIsolatedNode(fixture(), { signal: controller.signal })
-      .then(() => ({ passed: true, error: undefined }), (error: unknown) => ({ passed: false, error }));
+    const operation = validateIsolatedNode(fixture(), { signal: controller.signal });
     try {
-      let cleaning = false; const until = performance.now() + 5000;
-      while (performance.now() < until) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        cleaning = (await fake.pollCalls()).some(({ args }) => args[0] === "rm" && args.at(-1).endsWith("-storage"));
-        if (cleaning) break;
-      }
-      expect(cleaning).toBe(true); const guardedDuringCleanup = active;
+      await fake.waitForPhase("rm-storage", operation);
+      const guardedDuringCleanup = active;
       if (event === "caller cancellation") controller.abort();
       else if (event === "watchdog expiry") { expect(expire).toBeTypeOf("function"); expire!(); }
       else clock!.mockReturnValue(start + ISOLATION_LIMITS.operationMs);
       await fake.releaseCleanup();
-      const outcome = await operation;
-      expect(outcome.passed).toBe(false); expect(outcome.error).toBeInstanceOf(Error);
-      expect((outcome.error as Error).message).toMatch(event === "caller cancellation" ? /cancelled/ : /operation.*timed out/i);
+      await expect(operation).rejects.toThrow(event === "caller cancellation" ? /cancelled/ : /operation.*timed out/i);
       expect(guardedDuringCleanup).toBe(true); expect(active).toBe(false);
       const calls = await fake.calls();
       const created = calls.filter(({ args }) => args[0] === "create").map(({ args }) => args[args.indexOf("--name") + 1]);
       expect(calls.filter(({ args }) => args[0] === "rm").map(({ args }) => args.at(-1))).toEqual(expect.arrayContaining(created));
       expect(calls.filter(({ args }) => args[0] === "volume" && args[1] === "rm")).toHaveLength(3);
       await expect(access(calls[0]!.cwd)).rejects.toThrow();
-    } finally { await fake.releaseCleanup(); controller.abort(); await operation; }
+    } finally { controller.abort(); await fake.releaseCleanup(); await Promise.allSettled([operation]); }
   }, 15_000);
   it("keeps the original failure when Docker cleanup also fails", async () => {
     await fakeDocker({ failAt: "start:check", cleanupFailure: true });

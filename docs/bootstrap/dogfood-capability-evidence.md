@@ -2,6 +2,14 @@
 
 Governing issue: [#63](https://github.com/OMT-Global/bootstrap/issues/63).
 
+## Verification on 2026-12-01
+
+The read-only repository plans found all 50 managed Bootstrap files and all five managed Flow files unchanged. Local conformance reported 17 passes for Bootstrap and 18 for Flow, with zero blockers in either repository. The corrected planner verified CodeQL coverage at both checked commits. [Bootstrap source](https://github.com/OMT-Global/bootstrap/tree/ec091b1c87b3db231fc461240080258c6075d6ea) · [Bootstrap CodeQL run](https://github.com/OMT-Global/bootstrap/actions/runs/46663121866) · [Flow source](https://github.com/OMT-Global/flow/tree/a7d82922dceee4bd356237a21b189f94ce9edfb4) · [Flow CodeQL run](https://github.com/OMT-Global/flow/actions/runs/46185958555)
+
+Each local report retained one warning about license recognition. GitHub identified both licenses as MIT and returned the same license file at both commits. [Bootstrap license](https://api.github.com/repos/OMT-Global/bootstrap/license?ref=ec091b1c87b3db231fc461240080258c6075d6ea) · [Flow license](https://api.github.com/repos/OMT-Global/flow/license?ref=a7d82922dceee4bd356237a21b189f94ce9edfb4)
+
+GitHub’s signed release attestation verified Flow’s immutable `v1.0.1` tag object and the digests of all four downloaded assets. Both repositories’ policy snapshots matched the file in that release. Bootstrap still had no published GitHub Release. Its first immutable release remains open under the pilot. [Flow release](https://github.com/OMT-Global/flow/releases/tag/v1.0.1) · [Flow release record](https://github.com/OMT-Global/flow/issues/23#issuecomment-4966784516) · [Bootstrap releases](https://github.com/OMT-Global/bootstrap/releases) · [Bootstrap pilot](https://github.com/OMT-Global/bootstrap/issues/27)
+
 ## Verified dogfood outcomes on 2026-11-17
 
 The comparison used published Bootstrap `4062ce0` and Flow `a7d8292` with read-only GitHub observations. Both manifests resolved their pinned Flow policy bundle at the immutable Flow `v1.0.1` release. Conformance passed the action and reusable-workflow pin checks on those trees. [Bootstrap source](https://github.com/OMT-Global/bootstrap/tree/4062ce00d678555fd6c711c0df9f0d28ec6627ab), [Flow source](https://github.com/OMT-Global/flow/tree/a7d82922dceee4bd356237a21b189f94ce9edfb4), [immutable Flow release](https://github.com/OMT-Global/flow/releases/tag/v1.0.1)

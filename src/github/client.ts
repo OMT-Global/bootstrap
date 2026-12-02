@@ -1,9 +1,22 @@
+import { lstatSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import path from "node:path";
 import type { CommandRunner } from "../lib/process.js";
 import { execRunner } from "../lib/process.js";
 
 export interface GitHubApiOptions {
   runner?: CommandRunner;
   cwd?: string;
+}
+
+function hasPathEntry(file: string): boolean {
+  try {
+    return lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+  } catch (error) {
+    // A PATH segment can be a file rather than a searchable directory.
+    if (error instanceof Error && "code" in error && error.code === "ENOTDIR") return false;
+    throw error;
+  }
 }
 
 function releaseReadUnknown(category: string, status?: number): never {
@@ -22,8 +35,24 @@ export class GitHubClient {
   }
 
   async isAvailable(): Promise<boolean> {
-    const result = await this.runner("gh", ["--version"], this.cwd ? { cwd: this.cwd } : undefined);
-    return result.exitCode === 0;
+    try {
+      const result = await this.runner("gh", ["--version"], this.cwd ? { cwd: this.cwd } : undefined);
+      return result.exitCode === 0;
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      const failure = error as NodeJS.ErrnoException;
+      if (failure.code !== "ENOENT" || failure.syscall !== "spawn gh" || failure.path !== "gh") throw error;
+
+      // spawn also reports ENOENT for a missing cwd or an installed binary's missing interpreter.
+      const cwd = this.cwd ?? process.cwd();
+      if (this.cwd) await stat(cwd);
+      const windows = process.platform === "win32";
+      const directories = (process.env.PATH ?? (windows ? "" : "/usr/bin:/bin")).split(path.delimiter);
+      const names = windows ? ["gh", "gh.com", "gh.exe"] : ["gh"];
+      if (windows) directories.unshift(cwd);
+      if (directories.some(dir => names.some(name => hasPathEntry(path.resolve(cwd, dir, name))))) throw error;
+      return false;
+    }
   }
 
   async isAuthenticated(): Promise<boolean> {

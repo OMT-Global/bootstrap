@@ -42,7 +42,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/full-release-validation.yml": {
-      "sha256": "a7eaf0b54cb19086be1c3d450e8a7b29975325d6439cc6bca8c08b02a8d6e559",
+      "sha256": "7914f4fea60b208069492decba974b75ef8cd6885e4d05885b95622ab2016390",
       "source": "bootstrap"
     },
     ".github/workflows/issue-hygiene.yml": {
@@ -58,7 +58,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/release-postpublish.yml": {
-      "sha256": "9e01e5c3e5ae645f9e99fbaf74aac5a860a2572d27d632e9fb064cda4b65510a",
+      "sha256": "6f21447b1525b2acc002e96c37080fbc5170942edf4f08e658be565e1c4883e5",
       "source": "bootstrap"
     },
     ".github/workflows/release-preflight-reusable.yml": {
@@ -66,7 +66,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/release-preflight.yml": {
-      "sha256": "84671dca42ca0916100f81e2fd3e2836f63302ad7cb3733dbeae6f1a1b3380fb",
+      "sha256": "34e4a9e8acd0e8ce71bb7141a0d3930730b15bf18efdc1d58f9502639ab129ec",
       "source": "bootstrap"
     },
     ".github/workflows/release-publish-reusable.yml": {
@@ -74,7 +74,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/release-publish.yml": {
-      "sha256": "0a8a7d18d2a4d859d2f4bd67123dcf3b014a8b60c0a215e827c7da32005cc84a",
+      "sha256": "c6eb081ea281880c06823efb23c5177c445ed656a39d2a5a53847280856d4b7b",
       "source": "bootstrap"
     },
     ".github/workflows/security.yml": {
@@ -106,7 +106,7 @@
       "source": "bootstrap"
     },
     "docs/bootstrap/onboarding.md": {
-      "sha256": "45c13e8cd55e6444d8fdd1c81264e1cc4142a2c114ddab019bc90a4f0330c86c",
+      "sha256": "e39a681e3239bc1606baea03fa2fc19a22bb5cc004bf9e64ce7da7ecacc1cd33",
       "source": "bootstrap"
     },
     "docs/bootstrap/release-evidence-schema.md": {
@@ -114,7 +114,7 @@
       "source": "bootstrap"
     },
     "docs/bootstrap/release-train-contract.md": {
-      "sha256": "ff9a852b17dedb9331b4e155fce779628a4fd2de77c8ed424c2c2711aae87fc8",
+      "sha256": "251744dd3e68a52d966c624d84bd6530ce7d77d06bf2b2160c01a404d6fd4d57",
       "source": "bootstrap"
     },
     "docs/bootstrap/security.md": {
@@ -134,7 +134,7 @@
       "source": "bootstrap"
     },
     "project.bootstrap.yaml": {
-      "sha256": "0c5d8ef6680fadc5200d1e0d83de423614ebc004d872523eda091ac9d22ba7fe",
+      "sha256": "80b32709064be79acff702873b635dffe092a074d33083fc02a0493c06118562",
       "source": "bootstrap"
     },
     "scripts/check-detect-secrets.sh": {
@@ -202,7 +202,7 @@
       "source": "bootstrap"
     },
     "THIRD_PARTY_NOTICES.md": {
-      "sha256": "d735cf72ac4fcc9572b3c92e3940e5b3f12e26dbb46f6cfa2a81accf137ae40f",
+      "sha256": "fa4515cac3b1d62e8714e333122e1ee3392bad3d4735a5632b4d9a35f2f24a1e",
       "source": "bootstrap"
     }
   }

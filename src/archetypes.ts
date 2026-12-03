@@ -253,7 +253,7 @@ function repoReadme(manifest: BootstrapManifest): string {
 
       ## AI Attestation
 
-      This bootstrap also renders \`.github/workflows/ai-attestation.yml\` as a caller for the shared attestation workflow at \`${manifest.ci.aiAttestation.reusableWorkflowRepo}/.github/workflows/ai-attestation-reusable.yml@${manifest.ci.aiAttestation.reusableWorkflowRef}\`.
+      This bootstrap also renders \`.github/workflows/ai-attestation.yml\` as a caller for the shared attestation workflow at \`${aiAttestationWorkflowRef(manifest)}\`.
 
       Override the default provider, model, and prompt hash with repo variables (\`AI_ATTESTATION_PROVIDER\`, \`AI_ATTESTATION_MODEL\`, \`AI_ATTESTATION_PROMPT_HASH\`) or update \`project.bootstrap.yaml\` before production rollout.
     `
@@ -1637,12 +1637,15 @@ ${indentBlock(codeQlMatrix(manifest), 12)}
   `;
 }
 
+function aiAttestationWorkflowRef(manifest: BootstrapManifest): string {
+  const config = manifest.ci.aiAttestation;
+  return config.reusableWorkflowRepo === `${manifest.project.owner}/${manifest.project.name}`
+    ? "./.github/workflows/ai-attestation-reusable.yml"
+    : `${config.reusableWorkflowRepo}/.github/workflows/ai-attestation-reusable.yml@${config.reusableWorkflowRef}`;
+}
+
 function aiAttestationCallerWorkflow(manifest: BootstrapManifest): string {
   const config = manifest.ci.aiAttestation;
-  const reusableWorkflow =
-    config.reusableWorkflowRepo === `${manifest.project.owner}/${manifest.project.name}`
-      ? "./.github/workflows/ai-attestation-reusable.yml"
-      : `${config.reusableWorkflowRepo}/.github/workflows/ai-attestation-reusable.yml@${config.reusableWorkflowRef}`;
 
   return dedent`
     name: AI Attestation
@@ -1658,7 +1661,7 @@ function aiAttestationCallerWorkflow(manifest: BootstrapManifest): string {
 
     jobs:
       attest:
-        uses: ${reusableWorkflow}
+        uses: ${aiAttestationWorkflowRef(manifest)}
         with:
           artifact_name: '${config.artifactName}'
           retention_days: ${config.retentionDays}
@@ -3586,6 +3589,7 @@ ${indentBlock(setupSteps(manifest), 10)}
 }
 
 function onboardingDoc(manifest: BootstrapManifest): string {
+  const attestationWorkflow = aiAttestationWorkflowRef(manifest);
   const releaseTags = releaseTagExamples(manifest);
 
   return dedent`
@@ -3700,9 +3704,11 @@ ${manifest.ci.aiAttestation.enabled
       dedent`
         ## AI Attestation
 
-        - \`.github/workflows/ai-attestation.yml\` calls \`${manifest.ci.aiAttestation.reusableWorkflowRepo}/.github/workflows/ai-attestation-reusable.yml@${manifest.ci.aiAttestation.reusableWorkflowRef}\`.
+        - \`.github/workflows/ai-attestation.yml\` calls \`${attestationWorkflow}\`.
         - Override default metadata with repo variables (\`AI_ATTESTATION_PROVIDER\`, \`AI_ATTESTATION_MODEL\`, \`AI_ATTESTATION_PROMPT_HASH\`) before treating the artifact metadata as authoritative.
-        - Pin the reusable workflow to a tag or SHA once the control-plane contract is stable.
+        - ${attestationWorkflow.startsWith("./")
+          ? "GitHub loads this repository-local workflow from the same commit as the caller."
+          : "Pin the reusable workflow to a tag or SHA once the control-plane contract is stable."}
       `,
       4
     )

@@ -1,6 +1,7 @@
 import { createPublicKey, verify } from "node:crypto";
 import { z } from "zod";
 import { provenanceSigningKeyFingerprint } from "./provenance.js";
+import { NATIVE_SIGNING_ROUTE, nativeStageEnrollment } from "./private-provenance-native-contract.js";
 import {
   PrivateControlError, controlBase, controlCategory, controlCounter, controlDigest, controlHash,
   controlId, controlPurpose, controlText, controlTime, controlWire,
@@ -38,13 +39,12 @@ const signed = z.object({ payload: z.unknown(), signature }).strict();
 
 export const deploymentRolePurposes = ["controller", "public-signer", "capture", "ciphertext-verifier",
   "codex-approver", "read-broker", "audit", "gate-verifier", "public-exporter", "check-publisher"] as const;
-const rolePurpose = z.enum(deploymentRolePurposes);
+const rolePurpose = z.enum([...deploymentRolePurposes, "native-public-signer"]);
 const keyPurpose = z.enum(["deployment-root", "controller-admission", "public-manifest", "capture-receipt",
   "codex-read-approval", "audit-ack", "gate-observation", "requester-request", "producer-submission",
   "requester-transport", "producer-transport", "workload-transport"]);
-const endpointPurpose = z.enum(["capture", "read", "audit"]);
 const semanticPurpose = {
-  controller: "controller-admission", "public-signer": "public-manifest", capture: null,
+  controller: "controller-admission", "public-signer": "public-manifest", "native-public-signer": "public-manifest", capture: null,
   "ciphertext-verifier": "capture-receipt", "codex-approver": "codex-read-approval", "read-broker": null,
   audit: "audit-ack", "gate-verifier": "gate-observation", "public-exporter": null, "check-publisher": null
 } as const;
@@ -53,7 +53,7 @@ const controlRepository = z.object({
   id: numericId, ownerId: numericId, nameWithOwner: repositoryName, defaultRef: branchRef
 }).strict();
 const deploymentKey = z.object({
-  purpose: keyPurpose, fingerprint: controlDigest, publicJwk,
+  purpose: keyPurpose, nativeStage: z.literal(true).optional(), fingerprint: controlDigest, publicJwk,
   notBefore: controlTime, notAfter: controlTime, revoked: z.boolean(),
   custody: z.object({
     versionId: z.string().regex(/^[A-Za-z0-9.+_=/\-]{1,256}$/).refine((value) => value !== "null"),
@@ -82,7 +82,11 @@ const origin = physicalText(512).refine((v) => {
       && !url.search && !url.hash && url.pathname === "/";
   } catch { return false; }
 });
-const endpoint = z.object({ purpose: endpointPurpose, origin, tlsSpkiSha256: controlDigest }).strict();
+const endpoint = z.discriminatedUnion("purpose", [
+  z.object({ purpose: z.enum(["capture", "read", "audit"]), origin, tlsSpkiSha256: controlDigest }).strict(),
+  z.object({ purpose: z.literal("native-public-signing"), origin, tlsSpkiSha256: controlDigest,
+    route: z.literal(NATIVE_SIGNING_ROUTE) }).strict()
+]);
 const administration = z.object({
   configOwnerId: controlId, keyRecoveryOwnerId: controlId, retentionExceptionOwnerId: controlId, auditOwnerId: controlId
 }).strict();
@@ -94,10 +98,12 @@ export const deploymentBindingSchema = z.object({
     accountId, region: z.literal("us-east-2"),
     buckets: z.object({ payload: bucket, evidence: bucket, audit: bucket, state: bucket, custody: bucket, config: bucket }).strict(),
     keys: z.object({ clientArn: arn, serviceArn: arn, custodyArn: arn }).strict(),
-    roles: z.array(role).length(deploymentRolePurposes.length)
+    roles: z.array(role).min(deploymentRolePurposes.length).max(deploymentRolePurposes.length + 1)
   }).strict(),
-  workloads: z.array(workload).length(deploymentRolePurposes.length), keys: z.array(deploymentKey).min(1).max(64),
-  principals: z.array(principal).min(1).max(64), endpoints: z.array(endpoint).length(3),
+  workloads: z.array(workload).min(deploymentRolePurposes.length).max(deploymentRolePurposes.length + 1),
+  keys: z.array(deploymentKey).min(1).max(64),
+  principals: z.array(principal).min(1).max(64), endpoints: z.array(endpoint).min(3).max(4),
+  nativeStage: nativeStageEnrollment.optional(),
   github: z.object({ publisherAppId: numericId, installationId: numericId,
     requiredCheckName: z.literal("provenance/material-capture"), artifactWorkflowId: numericId }).strict(),
   policy: z.object({
@@ -213,20 +219,48 @@ function validateRepositories(binding: DeploymentBinding) {
   }
 }
 
+function validateNativeEnrollment(binding: DeploymentBinding) {
+  const stage = binding.nativeStage;
+  const signer = binding.workloads.find((worker) => worker.purpose === "native-public-signer");
+  const role = binding.aws.roles.find((worker) => worker.purpose === "native-public-signer");
+  const endpoint = binding.endpoints.find((item) => item.purpose === "native-public-signing");
+  const extra = stage ? 1 : 0;
+  requireControl(binding.workloads.length === deploymentRolePurposes.length + extra
+    && binding.aws.roles.length === deploymentRolePurposes.length + extra && binding.endpoints.length === 3 + extra);
+  if (!stage) {
+    requireControl(!signer && !role && !endpoint);
+    return;
+  }
+  const controller = binding.workloads.find((worker) => worker.purpose === "controller");
+  requireControl(signer?.id === stage.signerId && role && endpoint && controller?.id === stage.controllerId
+    && controller.runnerClass === "self-hosted" && controller.repositoryId === binding.controlRepository.id);
+  requireControl(binding.endpoints.every((item) => item === endpoint || item.origin !== endpoint.origin));
+  unique(stage.targets.map((target) => target.repositoryId));
+  const publisher = binding.workloads.find((worker) => worker.purpose === "check-publisher");
+  requireControl(publisher);
+  for (const target of stage.targets) {
+    requireControl(binding.repositories.some((repo) => repo.id === target.repositoryId)
+      && target.publisher.workloadId === publisher.id && target.publisher.appId === binding.github.publisherAppId
+      && target.publisher.installationId === binding.github.installationId);
+    if (!target.targetPolicy.ref.startsWith("refs/")) requireControl(target.targetPolicy.ref === target.targetPolicy.commit);
+  }
+}
+
 function validateAuthority(binding: DeploymentBinding, rootFingerprint: string, now: Date): InstalledDeployment["keys"] {
   unique(binding.keys.map((k) => k.fingerprint));
   unique(binding.keys.map((k) => provenanceSigningKeyFingerprint(k.publicJwk)));
   for (const key of binding.keys) {
+    requireControl(!key.nativeStage || key.purpose === "public-manifest");
     requireControl(key.fingerprint === provenanceSigningKeyFingerprint(key.publicJwk));
     requireControl(Date.parse(key.notBefore) < Date.parse(key.notAfter));
     requireControl(key.custody === undefined || key.purpose === "public-manifest" || key.purpose === "audit-ack"
       || key.purpose === "workload-transport");
   }
   const owned = new Map<string, string>();
-  function enroll(fingerprint: string | null, purpose: z.infer<typeof keyPurpose>, ownerId: string) {
+  function enroll(fingerprint: string | null, purpose: z.infer<typeof keyPurpose>, ownerId: string, nativeStage = false) {
     requireControl(fingerprint !== null && !owned.has(fingerprint));
     const key = binding.keys.find((k) => k.fingerprint === fingerprint);
-    requireControl(key && key.purpose === purpose);
+    requireControl(key && key.purpose === purpose && (key.nativeStage === true) === nativeStage);
     keyWindow(key, now);
     owned.set(fingerprint, ownerId);
   }
@@ -238,7 +272,7 @@ function validateAuthority(binding: DeploymentBinding, rootFingerprint: string, 
     requireControl(worker.id !== binding.admin.configOwnerId);
     const purpose = semanticPurpose[worker.purpose];
     if (purpose === null) requireControl(worker.signingKeyFingerprint === null);
-    else enroll(worker.signingKeyFingerprint, purpose, worker.id);
+    else enroll(worker.signingKeyFingerprint, purpose, worker.id, worker.purpose === "native-public-signer");
     if (worker.purpose === "public-exporter" || worker.purpose === "check-publisher") {
       requireControl(worker.transportKeyFingerprint === null);
     } else if (worker.purpose !== "audit" || worker.transportKeyFingerprint !== null) {
@@ -325,6 +359,7 @@ export function verifyInstalledDeployment(bytes: Uint8Array, bootstrap: Deployme
     validateRepositories(binding);
     validateWorkloads(binding);
     const keys = validateAuthority(binding, verified.fingerprint, now);
+    validateNativeEnrollment(binding);
     const evidence: InstalledDeployment = freeze({ binding, bindingSha256: controlHash(ownedBytes),
       rootFingerprint: verified.fingerprint, verifiedAt: now.toISOString(), localWorkloadId: pins.workloadId,
       configLocation: { bucket: pins.configBucket, key: pins.configKey }, keys });

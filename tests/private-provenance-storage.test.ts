@@ -141,6 +141,19 @@ describe("private ciphertext verifier", () => {
     expect(f.getObjectRetention.mock.calls[0]![0]).toEqual({ Bucket: config.bucket, Key: f.storage.key, VersionId: versionId, ExpectedBucketOwner: "123456789012" });
     expect(f.putObject).not.toHaveBeenCalled();
   });
+  it("returns the exact observed tuple even when the input changes during the read", async () => {
+    const f = fixture();
+    const selection = { ...f.storage };
+    f.getObject.mockImplementationOnce(async () => {
+      selection.key = `${config.prefix}22345678-1234-4123-8123-123456789abc.json`;
+      selection.versionId = "unobserved-version";
+      return { ...f.common(), ContentLength: f.bytes.length, Body: bodyOf(f.bytes) };
+    });
+    const result = await createPrivateCiphertextVerifier(config, f.verifyTransport).read(selection);
+    expect(result.storage).toEqual(f.storage);
+    expect(Object.isFrozen(result.storage)).toBe(true);
+    expect(f.getObjectRetention.mock.calls[0]![0]).toMatchObject({ Key: f.storage.key, VersionId: versionId });
+  });
   it.each([
     { region: "us-west-2" }, { bucket: "another-bucket" }, { key: `other/${captureId}.json` },
     { key: `${config.prefix}../${captureId}.json` }, { key: `${config.prefix}${captureId}.json.extra` },

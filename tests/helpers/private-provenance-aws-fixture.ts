@@ -16,7 +16,7 @@ export const now = new Date("2026-11-15T01:00:00.000Z");
 const controlBase = (domain: string) => ({ domain, version: 1, canonicalization: "sorted-json-v1" });
 
 type Purpose = typeof deploymentRolePurposes[number];
-function fixture(purpose: Purpose) {
+export function privateRoleFixture(purpose: Purpose) {
   const pairs = new Map<string, ProvenanceSigningKeyPair>();
   const keys: any[] = [];
   function key(purpose: string) {
@@ -77,8 +77,9 @@ function fixture(purpose: Purpose) {
     epoch: binding.epoch, bindingSha256: controlHash(bytes), issuedAt: now.toISOString(), validUntil });
   const current = (payload = pointer(), installed = install()) => verifyCurrentPointer({ bytes: signed(payload),
     bucket: bootstrap.configBucket, key: bootstrap.configKey }, installed, now);
-  return { binding, bootstrap, rootKey, rootFingerprint, key, signed, install, installFor, pointer, current,
-    testKeyPair: (fingerprint: string) => pairs.get(fingerprint)! };
+  const testKeyPair = (fingerprint: string) => pairs.get(fingerprint)!;
+  const privateKey = (fingerprint: string) => testKeyPair(fingerprint).privateKey;
+  return { binding, bootstrap, rootKey, rootFingerprint, key, privateKey, signed, install, installFor, pointer, current, testKeyPair };
 }
 
 const jwtPair = await generateKeyPair("RS256");
@@ -88,10 +89,11 @@ export const capturedAt = now.toISOString();
 export const retainUntil = new Date(now.getTime() + 90 * 86_400_000).toISOString();
 export const intent = { captureId, capturedAt, retainUntil };
 export type Hook = (phase: string, value: any, command?: any) => unknown;
-export async function payloadHarness(purpose: Purpose = "capture", hook?: Hook, configure?: (f: ReturnType<typeof fixture>) => void) {
-  const f = fixture(purpose);
+export async function payloadHarness(purpose: Purpose = "capture", hook?: Hook, configure?: (f: ReturnType<typeof privateRoleFixture>) => void,
+  shared?: ReturnType<typeof privateRoleFixture>) {
+  const f = shared ?? privateRoleFixture(purpose);
   configure?.(f);
-  const installed = f.install();
+  const installed = f.installFor(purpose);
   const worker = f.binding.workloads.find((w: any) => w.purpose === purpose);
   const role = f.binding.aws.roles.find((r: any) => r.purpose === purpose);
   const seconds = now.getTime() / 1000;

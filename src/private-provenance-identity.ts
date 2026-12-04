@@ -26,10 +26,13 @@ import {
   captureChallengeRequest, MAX_NATIVE_CAPTURE_DELIVERY, nativeCaptureDeliveryAck, parseNativeCaptureDelivery,
   verifyCaptureProducer, verifyNativeCaptureScope, verifyNativeCaptureSource, type NativeCaptureReplayIntent, type NativeCaptureSource, type NativeCaptureSubmission
 } from "./private-provenance-capture-ingress.js";
+import { prepareNativeCaptureKey } from "./private-provenance-native-capture-key.js";
+import { nativeCaptureReceiptUploadSchema, type NativeCaptureReceiptUpload } from "./private-provenance-native-receipt.js";
+import { verifyNativeCaptureProducerCategoryPolicy } from "./private-provenance-native-category-policy.js";
 import { NATIVE_REVIEW_MARKER } from "./private-provenance-native-contract.js";
 import { verifyNativeCaptureAdmission } from "./private-provenance-native-control.js";
 import { createPrivateCiphertextWriter, createPrivateCiphertextVerifier, type PrivateCaptureStorageIntent,
-  type PrivateCiphertextStorage, type PrivateCiphertextInspection } from "./private-provenance-storage.js";
+  type PrivateCiphertextStorage, type PrivateCiphertextInspection, type PrivatePutObjectRequest } from "./private-provenance-storage.js";
 import {
   inspectCurrentDeployment, inspectInstalledDeployment, verifyCurrentPointer,
   type InstalledDeployment, type CurrentDeployment
@@ -737,7 +740,7 @@ export function createPrivateNativeCaptureIngressFromDelivery(identity: PrivateR
   insist(owned && owned.identity === identity && owned.acknowledgement === "accepted" && !owned.started && !signal?.aborted
     && workloadResponseActive(owned.session.controller.signal, owned.deadline) && owned.requireCurrent);
   owned.requireCurrent();
-  const { ingress, reserveReplay } = createNativeCaptureProducerIngress<PrivateNativeDeliveredCaptureIntake>(identity, owned.source, signal, {
+  const { ingress, reserveReplay, checkCategoryPolicy, storeReservedEvidence } = createNativeCaptureProducerIngress<PrivateNativeDeliveredCaptureIntake>(identity, owned.source, signal, {
     requireActive() {
       owned.requireCurrent?.();
       insist(sessions.get(identity) === owned.session && !owned.ownerSignal?.aborted
@@ -747,7 +750,7 @@ export function createPrivateNativeCaptureIngressFromDelivery(identity: PrivateR
     deadline: owned.deadline, ownerSignal: owned.ownerSignal, controllerSocket: owned.socket
   });
   owned.started = true;
-  return Object.freeze({ ...ingress, reserveReplay });
+  return Object.freeze({ ...ingress, reserveReplay, checkCategoryPolicy, storeReservedEvidence });
 }
 
 function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureIntake | PrivateNativeDeliveredCaptureIntake>(
@@ -773,6 +776,8 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
     const challenges = new WeakMap<TLSSocket, Pending>();
     const intakes = new WeakMap<Intake, { socket: TLSSocket; replay: NativeCaptureReplayIntent; signal: AbortSignal;
       requireActive(): number; refreshReplay(signal: AbortSignal): Promise<void>; discard: () => void;
+      checkCategoryPolicy(policyBytes: Uint8Array): ReturnType<typeof verifyNativeCaptureProducerCategoryPolicy>;
+      store(policy: Buffer, signal: AbortSignal): Promise<NativeCaptureReceiptUpload>;
       reservation?: "attempted" | PrivateNativeCaptureReplayReservation }>();
     let claimed = false;
 
@@ -892,7 +897,42 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
             requireCurrent = refreshed.requireCurrent;
             requireActive();
           };
-          intakes.set(intake, { socket, replay: verified.replay, signal: connection.signal, requireActive, refreshReplay, discard });
+          const checkCategoryPolicy = (policyBytes: Uint8Array) => {
+            requireActive();
+            const now = Math.max(handoffTime(started, handoffClock()), requireCurrent?.() ?? 0);
+            const result = verifyNativeCaptureProducerCategoryPolicy(current, sourceBytes, policyBytes, owned.evidence,
+              verified.replay.submission.producerId, new Date(now));
+            requireActive();
+            return result;
+          };
+          const store = async (policy: Buffer, abortSignal: AbortSignal) => {
+            insist(delivery);
+            await refreshReplay(abortSignal);
+            checkCategoryPolicy(policy);
+            const activeTime = () => {
+              requireActive();
+              return new Date(Math.max(handoffTime(started, handoffClock()), requireCurrent?.() ?? 0));
+            };
+            const plan = prepareNativeCaptureKey(current, sourceBytes, activeTime());
+            const sealed = await sealReservedNativeEvidence(session, plan, owned.evidence, activeTime, refreshReplay, abortSignal);
+            const refreshCapture = async (sendSignal: AbortSignal) => {
+              requireActive();
+              const refreshed = await delivery.refresh(sendSignal);
+              refreshed.requireCurrent();
+              requireActive();
+            };
+            try {
+              const capturedAt = new Date(wall).toISOString();
+              const storage = await putPrivateCiphertext(identity, sealed, { captureId: randomUUID(), capturedAt,
+                retainUntil: new Date(wall + RETENTION_MS).toISOString() }, abortSignal, refreshCapture);
+              requireActive();
+              const upload = nativeCaptureReceiptUploadSchema.parse({ storage, capturedAt,
+                ciphertextEnvelopeSha256: controlHash(sealed), contentLength: sealed.byteLength });
+              return Object.freeze({ ...upload, storage: Object.freeze(upload.storage) });
+            } finally { sealed.fill(0); }
+          };
+          intakes.set(intake, { socket, replay: verified.replay, signal: connection.signal, requireActive, refreshReplay,
+            checkCategoryPolicy, store, discard });
           claimed = true;
           rejectedEvidence = undefined;
           return intake;
@@ -989,8 +1029,68 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
         owned.discard();
       }
     });
-    return { ingress, reserveReplay };
+    /** Check the captured bytes against the enrolled policy. This returns digests and categories only. */
+    function checkCategoryPolicy(socket: TLSSocket, intake: Intake, reservation: PrivateNativeCaptureReplayReservation,
+      policyBytes: Uint8Array) {
+      try {
+        const owned = intakes.get(intake);
+        insist(delivery && owned?.socket === socket && typeof owned.reservation === "object" && owned.reservation === reservation);
+        return owned.checkCategoryPolicy(policyBytes);
+      } catch { throw new PrivateIdentityError(); }
+    }
+
+    async function storeReservedEvidence(socket: TLSSocket, intake: Intake, reservation: PrivateNativeCaptureReplayReservation,
+      policyBytes: Uint8Array, requestSignal?: AbortSignal): Promise<NativeCaptureReceiptUpload> {
+      try {
+        const owned = intakes.get(intake);
+        insist(delivery && owned?.socket === socket && typeof owned.reservation === "object" && owned.reservation === reservation);
+        // Claim before calling socket methods or inspecting input. An uncertain outcome remains consumed.
+        owned.reservation = "attempted";
+        try {
+          insist(requestSignal === undefined || requestSignal instanceof AbortSignal);
+          const remaining = owned.requireActive();
+          const policy = snapshotBytes(policyBytes, MAX_DOCUMENT);
+          const parents = requestSignal ? [owned.signal, requestSignal] : [owned.signal];
+          return await bounded(parents, (signal) => owned.store(policy, signal), remaining);
+        } finally { owned.discard(); }
+      } catch { throw new PrivateIdentityError(); }
+    }
+
+    return { ingress, reserveReplay, checkCategoryPolicy, storeReservedEvidence };
   } catch { throw new PrivateIdentityError(); }
+}
+
+/** Only the original capture role receives a key response and supplies the privately held intake buffer. */
+async function sealReservedNativeEvidence(session: Session, plan: ReturnType<typeof prepareNativeCaptureKey>, evidence: Buffer,
+  activeTime: () => Date, refresh: (signal: AbortSignal) => Promise<void>, signal: AbortSignal) {
+  const lease = await exchange(session, plan.sessionPolicy, signal, true);
+  const closeKms = closeResourceOnAbort(signal, () => lease.kms?.destroy());
+  const closeS3 = closeResourceOnAbort(signal, () => lease.s3.destroy());
+  let ciphertext: Buffer | undefined;
+  try {
+    await refresh(signal);
+    const at = activeTime();
+    insist(lease.kms && !signal.aborted && at.getTime() < lease.expires);
+    const leaseSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(lease.expires - at.getTime()))]);
+    const result = await lease.kms.send(plan.takeRequest(at, leaseSignal), { abortSignal: leaseSignal });
+    const clearKey = closeResourceOnAbort(leaseSignal, () => {
+      try { if (result.Plaintext instanceof Uint8Array) result.Plaintext.fill(0); }
+      finally { if (result.CiphertextBlob instanceof Uint8Array) result.CiphertextBlob.fill(0); }
+    });
+    try {
+      insist(!leaseSignal.aborted);
+      await refresh(leaseSignal);
+      const now = activeTime();
+      insist(!leaseSignal.aborted && now.getTime() < lease.expires);
+      ciphertext = plan.seal(result, evidence, now, leaseSignal);
+      return ciphertext;
+    } finally { clearKey(); }
+  } finally {
+    try {
+      try { closeKms(); }
+      finally { closeS3(); }
+    } catch (error) { ciphertext?.fill(0); throw error; }
+  }
 }
 
 function immutableObjectPolicy(session: Session, bucket: string, key: string, versionId: string | undefined,
@@ -1053,28 +1153,46 @@ function normalizedObject(output: Json) {
 /** Fixed SDK upload; intent is checked data, not capture admission or a receipt. Never retry an uncertain write. */
 export async function putPrivateRoleCiphertext(identity: PrivateRoleIdentity, bytes: Uint8Array,
   intent: PrivateCaptureStorageIntent, signal?: AbortSignal): Promise<PrivateCiphertextStorage> {
+  return putPrivateCiphertext(identity, bytes, intent, signal);
+}
+
+async function putPrivateCiphertext(identity: PrivateRoleIdentity, bytes: Uint8Array, intent: PrivateCaptureStorageIntent,
+  signal?: AbortSignal, refreshCapture?: (signal: AbortSignal) => Promise<void>): Promise<PrivateCiphertextStorage> {
   try {
     const { session, binding, config } = payloadSession(identity, "capture");
     insist(bytes instanceof Uint8Array && bytes.byteLength > 0 && bytes.byteLength <= PRIVATE_PROVENANCE_LIMITS.envelope);
-    const owned = Buffer.from(bytes); const admitted = structuredClone(intent);
+    // The hosted continuation already holds the sole reference to its sealed buffer and clears it on exit.
+    const owned = refreshCapture && Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    const admitted = structuredClone(intent);
     clientKey(owned, binding.aws.keys.clientArn);
     const captured = Date.parse(timestamp.parse(admitted.capturedAt));
     insist(captured <= Date.now() && Date.now() - captured <= binding.policy.clockSkewSeconds * 1000
       && admitted.retainUntil === new Date(captured + RETENTION_MS).toISOString());
     return await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
-      const writer = createPrivateCiphertextWriter(config, { region: REGION,
-        async putObject(request) {
-          await fresh(session, abortSignal);
-          const lease = await exchange(session, immutableObjectPolicy(session, binding.aws.buckets.payload, request.Key, undefined, admitted.retainUntil), abortSignal);
-          try {
-            const scoped = { ...session, ...lease }; await pointer(scoped, abortSignal);
-            insist(!abortSignal.aborted && Date.now() - captured <= binding.policy.clockSkewSeconds * 1000);
-            const result = await lease.s3.send(new PutObjectCommand({ ...request,
-              ObjectLockRetainUntilDate: new Date(request.ObjectLockRetainUntilDate) }), { abortSignal });
-            const normalized = normalizedObject(result);
-            await fresh(session, abortSignal); return normalized;
-          } finally { lease.s3.destroy(); }
-        } });
+      const refreshWriter = refreshCapture ?? ((signal: AbortSignal) => fresh(session, signal));
+      const send = async (request: PrivatePutObjectRequest, sendSignal: AbortSignal) => {
+        await refreshWriter(sendSignal);
+        // Hosted capture refreshes configuration under its original authenticated role.
+        const policy = immutableObjectPolicy(session, binding.aws.buckets.payload, request.Key, undefined,
+          admitted.retainUntil, refreshCapture === undefined);
+        const lease = await exchange(session, policy, sendSignal);
+        try {
+          if (refreshCapture) await refreshCapture(sendSignal);
+          else await pointer({ ...session, ...lease }, sendSignal);
+          insist(!sendSignal.aborted && Date.now() < lease.expires && Date.now() - captured <= binding.policy.clockSkewSeconds * 1000);
+          const result = await lease.s3.send(new PutObjectCommand({ ...request,
+            ObjectLockRetainUntilDate: new Date(request.ObjectLockRetainUntilDate) }), { abortSignal: sendSignal });
+          const normalized = normalizedObject(result);
+          await refreshWriter(sendSignal);
+          return normalized;
+        } finally { lease.s3.destroy(); }
+      };
+      const writer = createPrivateCiphertextWriter(config, { region: REGION, async putObject(request, writerSignal) {
+        const sendSignal = AbortSignal.any([abortSignal, writerSignal]);
+        const clear = refreshCapture ? closeResourceOnAbort(sendSignal, () => request.Body.fill(0)) : undefined;
+        try { return await send(request, sendSignal); }
+        finally { clear?.(); }
+      } });
       return await writer.put(owned, admitted);
     }, 30_000);
   } catch { throw new PrivateIdentityError(); }

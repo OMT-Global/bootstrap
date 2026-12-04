@@ -203,7 +203,8 @@ export function createPrivateCiphertextVerifier(config: PrivateCiphertextConfig,
       assert(!signal.aborted);
       const inspection: PrivateCiphertextInspection = Object.freeze({ sha256: hash.toString("hex"), mode: retained.Retention.Mode,
         retainUntil: retained.Retention.RetainUntilDate, sseKeyArn: result.SSEKMSKeyId });
-      return { bytes, inspection };
+      const observedStorage = Object.freeze({ region: fixed.region, bucket: address.Bucket, key: address.Key, versionId: result.VersionId });
+      return Object.freeze({ bytes, inspection, storage: observedStorage });
     });
   }
   return Object.freeze({ read, async inspect(storage: PrivateCiphertextStorage) { return (await read(storage)).inspection; } });

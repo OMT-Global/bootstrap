@@ -12,7 +12,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/ci/build-fleet-read-worker.mjs",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
@@ -33,6 +33,7 @@
   "devDependencies": {
     "@types/commonmark": "0.27.10",
     "@types/node": "^24.19.4",
+    "esbuild": "0.28.1",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vitest": "4.1.12"

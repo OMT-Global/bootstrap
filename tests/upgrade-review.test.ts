@@ -15,8 +15,8 @@ vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return { ...actual,
     realpath: async (file: string) => file.startsWith("/etc/bootstrap") ? file : actual.realpath(file),
-    lstat: async (file: string) => actual.lstat(file === "/etc/bootstrap/fleet-signers/fixture.key" ? fixture.key
-      : ["/etc/bootstrap", "/etc/bootstrap/fleet-signers"].includes(file) ? fixture.empty : file === "/etc" && process.platform === "darwin" ? "/private/etc" : file),
+    lstat: async (file: string, options?: Parameters<typeof actual.lstat>[1]) => actual.lstat(file === "/etc/bootstrap/fleet-signers/fixture.key" ? fixture.key
+      : ["/etc/bootstrap", "/etc/bootstrap/fleet-signers"].includes(file) ? fixture.empty : file === "/etc" && process.platform === "darwin" ? "/private/etc" : file, options),
     rm: async (file: string, options: any) => {
       if (fixture.cleanupFailure && path.basename(file).startsWith("bootstrap-review-workspace-")) throw new Error("fabricated cleanup failure");
       return actual.rm(file, options);
@@ -108,6 +108,7 @@ import { neutralEnvironment } from "../src/upgrade-host.js";
 import { generateProvenanceSigningKeyPair } from "../src/provenance.js";
 import { prepareNativePrepublicationOperation, readNativePrepublicationOperation } from "../src/upgrade-native-operation.js";
 import type { PreparedUpgrade } from "../src/upgrade-preparation.js";
+import { assertReviewedGitTransportCleanup, describeReviewedGitTransport, disposeReviewedGitTransport, prepareReviewedGitTransport } from "../src/upgrade-publication-git.js";
 import { readAuthorizedSignature, signCandidateHook } from "../src/upgrade-signing.js";
 import { reviewCheckedCandidate, readReviewedCandidate } from "../src/upgrade-review.js";
 import { auditControlledReviewWorkspace, disposeControlledReviewWorkspace, openControlledReviewWorkspace, reviewWorkspaceContext } from "../src/upgrade-review-workspace.js";
@@ -138,10 +139,13 @@ beforeEach(async () => {
     const blob = git(repo, env, ["hash-object", "-w", "--stdin"], file.bytes).toString().trim(); entries.push(Buffer.from(`${file.mode} ${blob}\t${file.path}\0`));
   }
   git(repo, env, ["update-index", "-z", "--index-info"], Buffer.concat(entries)); const tree = git(repo, env, ["write-tree"]).toString().trim();
-  const first = git(repo, env, ["commit-tree", tree], "root\n").toString().trim();
-  const left = git(repo, env, ["commit-tree", tree, "-p", first], "left\n").toString().trim();
-  const right = git(repo, env, ["commit-tree", tree, "-p", first], "right\n").toString().trim();
-  const base = git(repo, env, ["commit-tree", tree, "-p", left, "-p", right], "merge base\n").toString().trim();
+  // The reviewed candidate adds a README relative to its merge base.
+  git(repo, env, ["update-index", "--force-remove", "README.md"]);
+  const baseTree = git(repo, env, ["write-tree"]).toString().trim();
+  const first = git(repo, env, ["commit-tree", baseTree], "root\n").toString().trim();
+  const left = git(repo, env, ["commit-tree", baseTree, "-p", first], "left\n").toString().trim();
+  const right = git(repo, env, ["commit-tree", baseTree, "-p", first], "right\n").toString().trim();
+  const base = git(repo, env, ["commit-tree", baseTree, "-p", left, "-p", right], "merge base\n").toString().trim();
   git(repo, env, ["update-ref", "refs/heads/codex/bootstrap-public-base", base]);
   execFileSync("/usr/bin/ssh-keygen", ["-t", "ed25519", "-N", "", "-C", "", "-f", fixture.key], { env, stdio: ["ignore", "pipe", "pipe"] });
   const publicKey = (await readFile(fixture.key + ".pub", "utf8")).trim();
@@ -258,6 +262,18 @@ describe("review consumer with fabricated native completion", () => {
     for (const directory of fixture.workspaces) await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
     expect(() => readReviewedCandidate({ ...reviewed })).toThrow(); await expect(reviewCheckedCandidate(checked, policy())).rejects.toThrow();
   });
+  it("accepts the exact signed commit from a completed review for branch transport", async () => {
+    const checked = await signCandidateHook(ticket, policy());
+    const reviewed = await reviewCheckedCandidate(checked, policy());
+    const { repository, candidateCommit, baseCommit, branch } = readReviewedCandidate(reviewed).facts.candidate;
+    await expect(prepareReviewedGitTransport({ ...reviewed })).rejects.toThrow();
+    const transport = await prepareReviewedGitTransport(reviewed);
+    try {
+      expect(describeReviewedGitTransport(transport)).toMatchObject({ repository, candidateCommit, baseCommit, branch });
+    } finally {
+      assertReviewedGitTransportCleanup(await disposeReviewedGitTransport(transport), transport);
+    }
+  });
   it.each(["native failure", "source mutation", "cleanup uncertainty"])("cannot approve after %s", async (kind) => {
     const checked = await signCandidateHook(ticket, policy());
     if (kind === "native failure") fixture.nativeFailure = true;
@@ -309,7 +325,7 @@ describe("native prepublication operation from owned review and preparation", ()
     return { checked, reviewed, preparation, governance, governed, observed, provenance, preparedFacts };
   }
 
-  it("connects the original reviewed candidate to a persistent journal claim", async () => {
+  it("binds the reserved attempt and local Git transport to the same signed candidate", async () => {
     const { reviewed, preparation, governance } = await prepare();
     fixture.projection.attemptDirectory = await realpath(fixture.empty);
     const operation = prepareNativePrepublicationOperation(reviewed, preparation, governance);
@@ -317,13 +333,24 @@ describe("native prepublication operation from owned review and preparation", ()
     const data = await readNativePrepublicationOperation(operation);
     expect(await publicationRepositoryBlocked(policy(), 42)).toBe(false);
     const claim = await claimPublicationAttempt(policy(), operation);
-    expect(describePublicationAttempt(claim)).toMatchObject({
-      operationId: data.operationId, phase: "ready", lastAttempt: "none", barrier: "retained",
-      intent: { repository: data.context.subject.repository, candidateCommit: data.context.subject.commitSha, operationContextSha256: data.operationContextSha256 }
-    });
-    expect(await publicationRepositoryBlocked(policy(), 42)).toBe(true);
-    expect((await recordPublicationReconciliation(claim, "cancelled")).phase).toBe("reconcile-required");
-    await closePublicationAttempt(claim);
+    try {
+      expect(describePublicationAttempt(claim)).toMatchObject({
+        operationId: data.operationId, phase: "ready", lastAttempt: "none", barrier: "retained",
+        intent: { repository: data.context.subject.repository, candidateCommit: data.context.subject.commitSha, operationContextSha256: data.operationContextSha256 }
+      });
+      expect(await publicationRepositoryBlocked(policy(), 42)).toBe(true);
+      const transport = await prepareReviewedGitTransport(reviewed);
+      try {
+        const { repository, repositoryId, candidateCommit, baseCommit, branch } = describeReviewedGitTransport(transport);
+        expect(describePublicationAttempt(claim).intent).toMatchObject({ repository, repositoryId, candidateCommit, baseCommit, branch });
+        expect(describePublicationAttempt(claim).lastAttempt).toBe("none");
+      } finally {
+        assertReviewedGitTransportCleanup(await disposeReviewedGitTransport(transport), transport);
+      }
+      expect((await recordPublicationReconciliation(claim, "cancelled")).phase).toBe("reconcile-required");
+    } finally {
+      await closePublicationAttempt(claim);
+    }
     await expect(claimPublicationAttempt(policy(), operation)).rejects.toThrow();
   });
 

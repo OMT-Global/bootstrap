@@ -1,0 +1,11 @@
+# Fleet branch transport
+
+The branch transport consumes the exact Git bundle from an owned, independently reviewed candidate. It imports the bundle into a fresh private bare repository with an empty template and neutral Git configuration. It verifies the intended base, tree, signed commit ID and complete object connectivity before deriving the required App permission from the base-to-candidate diff. The diff uses raw path records with rename detection disabled, so workflow additions, deletions, moves in either direction and mode changes all require workflow write permission.
+
+The internal transport accepts one attempt per prepared handle. It pushes only the candidate commit to the reviewed branch, with an empty expected value in the Git ref lease. After a successful command it accepts only one matching porcelain new-branch record, then reads the exact ref from the same fixed GitHub HTTPS origin. An existing branch with the same commit can make Git exit successfully with an up-to-date record. This, any ambiguous response, or any mismatched readback requires reconciliation. Disposal cancels and waits for the tracked operation, whose fixed executor must settle its Git processes before returning.
+
+The disposable workspace lives under owner-controlled temporary directories or root-owned sticky directories on the trusted host. Disposal rechecks the workspace's owner, mode, device and inode, removes it, and confirms its path is absent before issuing an opaque cleanup proof. A missing or replaced workspace leaves cleanup unconfirmed. The proof verifies only against the original transport, even when a second one carries the same candidate. A publication owner must verify it against the transport used for the actual PR and separately verify token revocation and custody settlement.
+
+The publication owner still needs to verify current eligibility, bind public and private provenance, claim the repository barrier, flush the attempt record before the push, and arrange App token acquisition and revocation. The branch observation carries no authority to create a PR, release the barrier, or satisfy GitHub review.
+
+The transport tests use disposable local bare Git repositories and ephemeral SSH signatures. The production App credential executor and complete publication workflow remain integration work under ADR-0062.

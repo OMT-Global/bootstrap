@@ -60,7 +60,8 @@ import * as backend from "../src/isolation/node-validation.js";
 import { copySnapshotFiles } from "../src/upgrade-git.js";
 import { acquireObservedUpgradeSnapshot, acquirePreparedHistory, copyPreparedHistoryBundle, discardPreparedHistory, preparePublicUpgrade } from "../src/upgrade-history.js";
 import { prepareObservedUpgrade, describePreparedUpgrade, discardPreparedUpgrade } from "../src/upgrade-preparation.js";
-import { completeSignedCandidate, copyCandidateSigningRequest, copyCheckedCandidateBundle, describeCheckedCandidate, discardCandidateHook, discardCheckedCandidate, prepareCandidateHook, type CandidateCommitPlan } from "../src/upgrade-validation.js";
+import { completeSignedCandidate, copyCandidateSigningRequest, copyCheckedCandidateBundle, describeCheckedCandidate, describeCheckedPreparation,
+  discardCandidateHook, discardCheckedCandidate, prepareCandidateHook, type CandidateCommitPlan } from "../src/upgrade-validation.js";
 import { fixture, git, roots } from "./helpers/fleet-validation-fixture.js";
 
 async function setupPublicBase() {
@@ -173,6 +174,9 @@ describe("candidate history, hook and signature composition (fabricated isolatio
     expect(copyCandidateSigningRequest(ticket).repositoryId).toBe(42);
     const raw = await sign(data, request.unsignedCommit); request.unsignedCommit.fill(0);
     const checked = await completeSignedCandidate(ticket, raw); const facts = describeCheckedCandidate(checked);
+    expect(describeCheckedPreparation(checked, data.candidate, data.observation)).toEqual({ facts: describePreparedUpgrade(data.candidate), separateProvenancePolicy: false });
+    expect(() => describeCheckedPreparation(checked, { ...data.candidate }, data.observation)).toThrow("unavailable");
+    expect(() => describeCheckedPreparation(checked, data.candidate, { ...data.observation })).toThrow("unavailable");
     expect(data.calls.map((call) => call.phase)).toEqual(["prepared-hook", "final-check"]);
     expect(facts).toMatchObject({ repository: "OMT-Global/bootstrap-fixture", repositoryId: 42, baseCommit: data.head, preparedTree: describePreparedUpgrade(data.candidate).tree, sourceSha256: describePreparedUpgrade(data.candidate).sourceSha256,
       commitPlanSha256: request.commitPlanSha256, authority: "none", signerAuthorization: "unverified", pilot: "unverified", independentReview: "pending", publication: "pending", signature: "verified", hook: "completed", finalCheck: "completed" });

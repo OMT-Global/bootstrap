@@ -28,7 +28,7 @@ import { capturePublicGenerator, generatorSnapshot } from "../src/upgrade-genera
 import * as gitData from "../src/upgrade-git.js";
 import { neutralEnvironment } from "../src/upgrade-host.js";
 import { observePublicPolicies, POLICY_PUBLISHER } from "../src/upgrade-policy.js";
-import { copyPreparedUpgradeSource, describePreparedUpgrade, discardPreparedUpgrade, prepareObservedUpgrade } from "../src/upgrade-preparation.js";
+import { copyPreparedUpgradeSource, describePreparationForPolicy, describePreparedUpgrade, discardPreparedUpgrade, prepareObservedUpgrade } from "../src/upgrade-preparation.js";
 
 const roots: string[] = [];
 const repository = "OMT-Global/bootstrap-fixture";
@@ -87,7 +87,8 @@ class PublicFixture {
     Object.defineProperty(response, "url", { value: url.href }); return response;
   }
 }
-async function fixture(options: { projectManifest?: boolean; drift?: boolean; modeDrift?: boolean; version?: string; canonicalization?: "sorted-utf16-v1"; state?: boolean } = {}) {
+async function fixture(options: { projectManifest?: boolean; drift?: boolean; modeDrift?: boolean; version?: string; canonicalization?: "sorted-utf16-v1"; state?: boolean;
+  separateProvenancePolicy?: boolean } = {}) {
   const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-preparation-test-")); roots.push(directory); operator.fixture = directory;
   const [home, sourceRoot, publisherRoot, empty] = ["home", "source", "publisher", "empty"].map((name) => path.join(directory, name));
   await Promise.all([home, sourceRoot, publisherRoot, empty].map((root) => mkdir(root!))); operator.home = home!;
@@ -116,6 +117,7 @@ async function fixture(options: { projectManifest?: boolean; drift?: boolean; mo
     ".githooks/pre-commit": "#!/bin/sh\nexit 91\n", LICENSE: "Project-owned terms\n" };
   if (options.drift) files["README.md"] = "committed unmanaged drift\n";
   if (options.state) files[".bootstrap/bootstrap-state.json"] = "{}\n";
+  if (options.separateProvenancePolicy) files["policies/security-provenance-v1.json"] = '{"publicProvenance":{"signatureAlgorithm":"sigstore-dsse"}}\n';
   const source = new Objects(sourceRoot!, env); const publisher = new Objects(publisherRoot!, env);
   const oldPolicy = await publisher.commit({ [POLICY_PUBLISHER.bundlePath]: JSON.stringify(bundle, null, 2) + "\n" });
   const targetRaw = Buffer.from("  \n" + JSON.stringify(targetBundle) + "\n");
@@ -139,6 +141,11 @@ afterEach(async () => {
 });
 
 describe("single-target source preparation with real temporary Git", () => {
+  it("carries separate provenance-policy presence from the verified source into its checked lineage", async () => {
+    const data = await fixture({ separateProvenancePolicy: true });
+    const candidate = await prepare(data);
+    expect(describePreparationForPolicy(candidate, data.observation).separateProvenancePolicy).toBe(true);
+  });
   it.each([false, true])("preserves raw unrelated bytes/modes and both fixedpoints; project-owned manifest=%s", async (projectManifest) => {
     const data = await fixture({ projectManifest, canonicalization: "sorted-utf16-v1" });
     const before = git(data.root, data.env, ["status", "--porcelain=v1", "-z"]);

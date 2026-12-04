@@ -27,7 +27,8 @@ export interface PreparedUpgradeFacts {
   readonly authority: "none"; readonly pilot: "unverified"; readonly hook: "pending"; readonly signing: "pending";
   readonly finalCheck: "pending"; readonly independentReview: "pending"; readonly publication: "pending";
 }
-interface PreparedData { facts: PreparedUpgradeFacts; files: IsolatedSourceFile[]; base: VerifiedGitSnapshot; signal?: AbortSignal }
+interface PreparedData { facts: PreparedUpgradeFacts; files: IsolatedSourceFile[]; base: VerifiedGitSnapshot; observation: PolicyObservation;
+  separateProvenancePolicy: boolean; signal?: AbortSignal }
 const prepared = new WeakMap<PreparedUpgrade, PreparedData>();
 const failure = () => new Error("Governed upgrade preparation unavailable.");
 const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -187,7 +188,9 @@ export async function prepareObservedUpgrade(input: {
     // Successful cleanup is part of preparation; failure never creates a handle.
     await repository.dispose(); repository = undefined; check();
     const handle = Object.freeze({}) as PreparedUpgrade;
-    prepared.set(handle, { facts, files, base: source, ...(parent ? { signal: parent } : {}) }); return handle;
+    const separateProvenancePolicy = [original, files].some((tree) => tree.some(({ path }) =>
+      /^(?:policy|policies)\/security-provenance-v1\.json$/i.test(path)));
+    prepared.set(handle, { facts, files, base: source, observation, separateProvenancePolicy, ...(parent ? { signal: parent } : {}) }); return handle;
   } catch { throw failure(); }
   finally {
     if (repository) {
@@ -200,6 +203,12 @@ function data(handle: PreparedUpgrade): PreparedData {
   const value = prepared.get(handle); if (!value || value.signal?.aborted) throw failure(); return value;
 }
 export function describePreparedUpgrade(handle: PreparedUpgrade): PreparedUpgradeFacts { return data(handle).facts; }
+export function describePreparationForPolicy(handle: PreparedUpgrade, observation: PolicyObservation):
+Readonly<{ facts: PreparedUpgradeFacts; separateProvenancePolicy: boolean }> {
+  const value = data(handle);
+  if (value.observation !== observation) throw failure();
+  return Object.freeze({ facts: value.facts, separateProvenancePolicy: value.separateProvenancePolicy });
+}
 /** Copies are data for trusted next consumers, not proof of hook/check/review completion. */
 export function copyPreparedUpgradeSource(handle: PreparedUpgrade): { base: VerifiedGitSnapshot; files: IsolatedSourceFile[] } {
   const value = data(handle); return { base: value.base, files: copied(value.files) };

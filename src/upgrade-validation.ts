@@ -8,7 +8,8 @@ import { freezeNodeValidation, ISOLATION_LIMITS, NODE_ISOLATION_IMAGE, NODE_ISOL
 import { validateIsolatedNode, type NodeValidationReport } from "./isolation/node-validation.js";
 import { acquirePreparedHistory, bundleSignedCandidate, copyPreparedHistoryBundle, discardPreparedHistory, type PreparedHistory } from "./upgrade-history.js";
 import { boundedCommand, decode, demand, neutralEnvironment, PRLIMIT_ARGS, requireLinuxHost, trustedExecutable } from "./upgrade-host.js";
-import { copyPreparedUpgradeSource, describePreparedUpgrade, type PreparedUpgrade } from "./upgrade-preparation.js";
+import type { PolicyObservation } from "./upgrade-policy.js";
+import { copyPreparedUpgradeSource, describePreparationForPolicy, describePreparedUpgrade, type PreparedUpgrade } from "./upgrade-preparation.js";
 
 export interface CandidateCommitPlan {
   branch: string; commitMessage: string; author: PlannedGitIdentity; committer: PlannedGitIdentity; hook: "none" | ".githooks/pre-commit";
@@ -23,7 +24,7 @@ interface HookData {
   candidate: PreparedUpgrade; history: PreparedHistory; input: FrozenNodeInput; key: string; unsigned: Buffer;
   hook: NodeValidationReport; signal: AbortSignal; parent?: AbortSignal; busy: boolean; cleanupOnly: boolean; historyClosed: boolean;
 }
-interface CheckedData { facts: CheckedCandidateFacts; bundle: Buffer; parent?: AbortSignal }
+interface CheckedData { facts: CheckedCandidateFacts; bundle: Buffer; preparation: PreparedUpgrade; parent?: AbortSignal }
 export interface CheckedCandidateFacts {
   readonly repository: string; readonly repositoryId: number;
   readonly baseCommit: string; readonly candidateCommit: string; readonly preparedTree: string; readonly sourceSha256: string;
@@ -129,7 +130,8 @@ export async function completeSignedCandidate(ticket: PreparedHookTicket, signed
       sourceSha256: input.sourceSha256, commitPlanSha256: input.commitPlanSha256, publicKeySha256: sha256(Buffer.from(value.key)), branch: input.branch,
       hook: "completed", signature: "verified", finalCheck: "completed", signerAuthorization: "unverified", authority: "none", pilot: "unverified", independentReview: "pending", publication: "pending" });
     const handle = Object.freeze({}) as CheckedCandidate;
-    checked.set(handle, { facts: completed, bundle: Buffer.from(result.bundle), ...(value.parent ? { parent: value.parent } : {}) }); value = undefined; return handle;
+    checked.set(handle, { facts: completed, bundle: Buffer.from(result.bundle), preparation: value.candidate,
+      ...(value.parent ? { parent: value.parent } : {}) }); value = undefined; return handle;
   } catch { throw failure(); }
   finally {
     if (value) {
@@ -145,5 +147,9 @@ export async function discardCandidateHook(ticket: PreparedHookTicket): Promise<
 }
 function result(handle: CheckedCandidate): CheckedData { const value = checked.get(handle); if (!value || value.parent?.aborted) throw failure(); return value; }
 export function describeCheckedCandidate(handle: CheckedCandidate): CheckedCandidateFacts { return result(handle).facts; }
+export function describeCheckedPreparation(handle: CheckedCandidate, preparation: PreparedUpgrade, observation: PolicyObservation): ReturnType<typeof describePreparationForPolicy> {
+  if (result(handle).preparation !== preparation) throw failure();
+  return describePreparationForPolicy(preparation, observation);
+}
 export function copyCheckedCandidateBundle(handle: CheckedCandidate): Buffer { return Buffer.from(result(handle).bundle); }
 export function discardCheckedCandidate(handle: CheckedCandidate): void { if (!checked.has(handle)) throw failure(); checked.delete(handle); }

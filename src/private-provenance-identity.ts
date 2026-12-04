@@ -1,3 +1,4 @@
+import { NATIVE_CAPTURE_ADMISSION_ROUTE } from "./private-provenance-native-contract.js";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID, sign } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
@@ -20,6 +21,10 @@ import {
 } from "./private-provenance-read.js";
 import { controlBase, controlDigest, controlHash, controlId, controlText, controlWire, parsePrivateControl,
   verifyPrivateControl, type PrivateControlKey } from "./private-provenance-control.js";
+import {
+  captureChallengeRequest, MAX_NATIVE_CAPTURE_DELIVERY, nativeCaptureDeliveryAck, parseNativeCaptureDelivery,
+  verifyCaptureProducer, verifyNativeCaptureScope, verifyNativeCaptureSource, type NativeCaptureReplayIntent, type NativeCaptureSource, type NativeCaptureSubmission
+} from "./private-provenance-capture-ingress.js";
 import { NATIVE_REVIEW_MARKER } from "./private-provenance-native-contract.js";
 import { verifyNativeCaptureAdmission } from "./private-provenance-native-control.js";
 import { createPrivateCiphertextWriter, createPrivateCiphertextVerifier, type PrivateCaptureStorageIntent,
@@ -90,23 +95,50 @@ async function bounded<T>(parents: readonly AbortSignal[], operation: (signal: A
     controller.abort();
   }
 }
-async function json(url: string, token: string | undefined, signal: AbortSignal, limit = 262_144): Promise<Json> {
+type HandoffClock = { wall: number; elapsed: number };
+
+const handoffClock = (): HandoffClock => ({ wall: Date.now(), elapsed: performance.now() });
+
+function handoffTime(started: HandoffClock, now: HandoffClock) {
+  insist(now.wall >= started.wall && now.elapsed >= started.elapsed);
+  return Math.max(now.wall, Math.floor(started.wall + (now.elapsed - started.elapsed)));
+}
+
+interface GitHubClock { observed: number; skewMs: number; requireFreshResponses?: boolean }
+
+async function jsonResponse(url: string, token: string | undefined, signal: AbortSignal, limit = 262_144, clock?: GitHubClock) {
+  const requestStartedAt = performance.now();
   const response = await fetch(url, { method: "GET", redirect: "error", signal, cache: "no-store",
     headers: { accept: "application/json", ...(url.startsWith("https://api.github.com/") ? { "x-github-api-version": "2022-11-28" } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+  const receivedAt = Date.now();
+  const receivedMonotonic = performance.now();
+  const date = response.headers.get("date");
+  const age = response.headers.get("age");
   insist(response.status === 200 && !response.redirected && !response.headers.has("link") && response.body);
   const reader = response.body.getReader(); const parts: Uint8Array[] = []; let total = 0;
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
   try {
+    if (clock) {
+      const observed = Date.parse(date ?? "");
+      insist(Number.isFinite(observed) && Math.abs(receivedAt - observed) <= clock.skewMs
+        && (!clock.requireFreshResponses || (age === null || age === "0") && new Date(observed).toUTCString() === date));
+      clock.observed = Math.max(clock.observed, observed);
+    }
     for (;;) {
       const next = await reader.read(); insist(!signal.aborted);
       if (next.done) break;
       total += next.value.byteLength; insist(total <= limit); parts.push(next.value);
     }
     const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts)));
-    insist(value !== null && typeof value === "object" && !Array.isArray(value)); return value as Json;
+    insist(value !== null && typeof value === "object" && !Array.isArray(value));
+    return { value: value as Json, date, age, receivedAt, receivedMonotonic, requestStartedAt };
   } finally { signal.removeEventListener("abort", cancel); cancel(); }
+}
+
+async function json(url: string, token: string | undefined, signal: AbortSignal, limit?: number, clock?: GitHubClock): Promise<Json> {
+  return (await jsonResponse(url, token, signal, limit, clock)).value;
 }
 
 function runtime(audience = AUDIENCE) {
@@ -160,13 +192,15 @@ async function verifyToken(token: string, installed: InstalledDeployment, signal
   insist(c.job_workflow_ref === workload.workflowRef && c.job_workflow_sha === workload.workflowSha);
   return c;
 }
-async function nativeContext(session: Pick<Session, "installed" | "githubToken" | "claims" | "runId" | "attempt">, signal: AbortSignal, workloadId?: string) {
+async function nativeContext(session: Pick<Session, "installed" | "githubToken" | "claims" | "runId" | "attempt">,
+  signal: AbortSignal, workloadId?: string, clock?: GitHubClock) {
   const { workload, repository } = enrollment(session.installed, workloadId); const c = session.claims;
   const prefix = `https://api.github.com/repos/${repository.nameWithOwner}`;
-  const get = (path: string) => json(prefix + path, session.githubToken, signal);
+  const get = (path: string) => json(prefix + path, session.githubToken, signal, undefined, clock);
   const sameRepository = (r: Json) => r && id(r.id) === repository.id && r.full_name === repository.nameWithOwner
     && r.owner && id(r.owner.id) === repository.ownerId;
-  insist(sameRepository(await get("")));
+  const liveRepository = await get("");
+  insist(sameRepository(liveRepository));
   const runPath = `/actions/runs/${session.runId}`;
   const run = await get(`${runPath}/attempts/${session.attempt}`);
   insist(id(run.id) === session.runId && id(run.run_attempt) === session.attempt && sameRepository(run.repository)
@@ -192,9 +226,10 @@ async function nativeContext(session: Pick<Session, "installed" | "githubToken" 
     && Array.isArray(job.labels) && job.labels.every((v: unknown) => typeof v === "string")
     && job.labels.includes("self-hosted") === (workload.runnerClass === "self-hosted") && id(job.runner_id));
   // Re-read current attempt so an older still-readable attempt cannot authenticate after a rerun/cancellation.
-  const current = await get(runPath);
+  const { value: current, ...timing } = await jsonResponse(prefix + runPath, session.githubToken, signal, undefined, clock);
   insist(id(current.id) === session.runId && id(current.run_attempt) === session.attempt
     && current.status === "in_progress" && current.conclusion === null && current.head_sha === c.sha);
+  return { liveRepository, attempt: run, current, startedAt: job.started_at as unknown, ...timing };
 }
 function sessionPolicy(installed: InstalledDeployment): string {
   const { binding } = enrollment(installed);
@@ -470,6 +505,405 @@ function payloadSession(identity: PrivateRoleIdentity, purpose: "capture" | "cip
   return { session, binding, config: { region: REGION as "us-east-2", bucket: binding.aws.buckets.payload,
     prefix: PAYLOAD_PREFIX, serviceKeyArn: binding.aws.keys.serviceArn } };
 }
+interface NativeWorkloadDeadline { expires: number; monotonicExpires: number }
+
+function workloadResponseActive(signal: AbortSignal, deadline?: NativeWorkloadDeadline) {
+  return !signal.aborted && (!deadline || Date.now() < deadline.expires && performance.now() < deadline.monotonicExpires);
+}
+
+function narrowWorkloadDeadline(deadline: NativeWorkloadDeadline, expires: number, now: number) {
+  deadline.expires = Math.min(deadline.expires, expires);
+  deadline.monotonicExpires = Math.min(deadline.monotonicExpires, performance.now() + deadline.expires - now);
+}
+
+function requireNativeWorkloadSocket(socket: TLSSocket, fingerprint: string) {
+  insist(socket instanceof TLSSocket && socket.encrypted && !socket.destroyed);
+  const protocol = socket.getProtocol();
+  insist(protocol === "TLSv1.2" || protocol === "TLSv1.3");
+  const certificate = socket.getX509Certificate();
+  insist(certificate && controlHash(certificate.publicKey.export({ type: "spki", format: "der" })) === fingerprint);
+}
+
+declare const nativeCaptureDeliveryBrand: unique symbol;
+
+export interface PrivateNativeCaptureDelivery { readonly [nativeCaptureDeliveryBrand]: true }
+
+type CaptureDeliveryMetadata = Readonly<z.infer<typeof nativeCaptureDeliveryAck>>;
+
+type ReceivedCaptureDelivery = {
+  identity: PrivateRoleIdentity; session: Session; socket: TLSSocket; source: NativeCaptureSource;
+  deadline: NativeWorkloadDeadline; acknowledgementDeadline: NativeWorkloadDeadline;
+  requestSignal: AbortSignal | undefined; ownerSignal: AbortSignal | undefined; endpointPin: string;
+  claims: JWTPayload; controllerId: string; pointerSha256: string; metadata: CaptureDeliveryMetadata;
+  acknowledgement: "ready" | "attempted" | "accepted"; started: boolean; requireCurrent?: () => void;
+};
+
+const nativeCaptureDeliveries = new WeakMap<PrivateNativeCaptureDelivery, ReceivedCaptureDelivery>();
+
+const captureDeliveryReservations = new WeakMap<Session, Map<string, NativeWorkloadDeadline>>();
+
+const captureAdmissionSockets = new WeakSet<TLSSocket>();
+
+async function refreshCaptureDelivery(delivery: ReceivedCaptureDelivery, signal: AbortSignal) {
+  const started = handoffClock();
+  const { session, binding } = payloadSession(delivery.identity, "capture");
+  insist(session === delivery.session && !delivery.ownerSignal?.aborted && workloadResponseActive(signal, delivery.deadline));
+  const clock: GitHubClock = { observed: 0, skewMs: binding.policy.clockSkewSeconds * 1000, requireFreshResponses: true };
+  const { claims } = delivery;
+  const activeController = await nativeContext({ ...session, claims, runId: String(claims.run_id), attempt: String(claims.run_attempt) },
+    signal, delivery.controllerId, clock);
+  const activeCapture = await nativeContext(session, signal, undefined, clock);
+  const current = await pointer(session, signal);
+  const now = Math.max(Date.now(), clock.observed);
+  const verified = verifyNativeCaptureSource(current, delivery.source, new Date(now));
+  insist(current.pointerSha256 === delivery.pointerSha256 && verified.admissionSha256 === delivery.metadata.admissionSha256
+    && verified.admission.publicEnvelopeSha256 === delivery.metadata.publicEnvelopeSha256
+    && typeof activeController.startedAt === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(activeController.startedAt)
+    && Date.parse(activeController.startedAt) <= Date.parse(verified.admission.issuedAt));
+  narrowWorkloadDeadline(delivery.deadline, verified.expires, now);
+  // GitHub's Date is rounded down and valid only for a fresh response. The upper bound includes elapsed local time.
+  for (const observation of [activeController, activeCapture]) {
+    const providerNow = Date.parse(observation.date ?? "");
+    delivery.deadline.monotonicExpires = Math.min(delivery.deadline.monotonicExpires,
+      observation.requestStartedAt + delivery.deadline.expires - (providerNow + 1000));
+  }
+  insist(workloadResponseActive(signal, delivery.deadline));
+  const requireCurrent = () => {
+    const effective = Math.max(handoffTime(started, handoffClock()), clock.observed);
+    insist(sessions.get(delivery.identity) === session && !delivery.ownerSignal?.aborted
+      && !delivery.requestSignal?.aborted && workloadResponseActive(session.controller.signal, delivery.deadline)
+      && effective < delivery.deadline.expires && current.pointerSha256 === delivery.pointerSha256);
+    inspectCurrentDeployment(current, new Date(effective));
+    const source = verifyNativeCaptureSource(current, delivery.source, new Date(effective));
+    insist(source.admissionSha256 === delivery.metadata.admissionSha256
+      && source.admission.publicEnvelopeSha256 === delivery.metadata.publicEnvelopeSha256);
+  };
+  requireCurrent();
+  return { current, requireCurrent };
+}
+
+/** Fixed controller-to-capture admission port. Producer evidence uses its own authenticated channel. */
+export function createPrivateNativeCaptureAdmissionIngress(identity: PrivateRoleIdentity, signal?: AbortSignal) {
+  const { session, binding } = payloadSession(identity, "capture");
+  const endpoint = binding.endpoints.find((entry) => entry.purpose === "capture");
+  const controller = binding.workloads.find(({ id }) => id === binding.nativeStage?.controllerId);
+  const transport = session.installed.keys.find((key) => key.ownerId === controller?.id
+    && key.purpose === "workload-transport" && key.fingerprint === controller?.transportKeyFingerprint);
+  insist(endpoint && controller?.purpose === "controller" && transport && !transport.revoked);
+  const { origin, tlsSpkiSha256 } = endpoint;
+  const audience = origin + NATIVE_CAPTURE_ADMISSION_ROUTE;
+  const challenges = new WeakMap<TLSSocket, { challengeId: string; nonce: string; deadline: NativeWorkloadDeadline }>();
+
+  const challenge = (socket: TLSSocket) => {
+    requireNativeWorkloadSocket(socket, tlsSpkiSha256);
+    insist(payloadSession(identity, "capture").session === session && !signal?.aborted && !captureAdmissionSockets.has(socket));
+    const windowMs = Math.min(binding.policy.challengeMaxSeconds * 1000, session.expires - Date.now());
+    insist(windowMs > 0);
+    const pending = { challengeId: randomUUID(), nonce: randomBytes(32).toString("base64"),
+      deadline: { expires: Date.now() + windowMs, monotonicExpires: performance.now() + windowMs } };
+    captureAdmissionSockets.add(socket);
+    challenges.set(socket, pending);
+    return Object.freeze({ challengeId: pending.challengeId, nonce: pending.nonce, origin, audience });
+  };
+
+  const receive = async (socket: TLSSocket, token: string, proof: Uint8Array, body: Uint8Array, requestSignal?: AbortSignal):
+    Promise<PrivateNativeCaptureDelivery> => {
+    const connection = new AbortController();
+    const close = () => connection.abort();
+    let listening = false;
+    try {
+      requireNativeWorkloadSocket(socket, tlsSpkiSha256);
+      socket.once("close", close);
+      listening = true;
+      const pending = challenges.get(socket);
+      challenges.delete(socket);
+      insist(pending && payloadSession(identity, "capture").session === session && !signal?.aborted && !requestSignal?.aborted
+        && workloadResponseActive(connection.signal, pending.deadline));
+      const bytes = snapshotBytes(body, MAX_NATIVE_CAPTURE_DELIVERY);
+      const verifiedProof = verifyPrivateControl(snapshotBytes(proof, MAX_DOCUMENT), workloadProof, "workload-transport", [{
+        ownerId: transport.ownerId, purpose: "workload-transport", publicKey: transport.publicJwk,
+        notBefore: transport.notBefore, notAfter: transport.notAfter, revoked: transport.revoked
+      }], new Date());
+      const request = verifiedProof.payload;
+      const bodySha256 = controlHash(bytes);
+      insist(request.workloadId === controller.id && request.challengeId === pending.challengeId && request.nonce === pending.nonce
+        && request.origin === origin && request.audience === audience && request.bodySha256 === bodySha256);
+      const source = parseNativeCaptureDelivery(bytes);
+      const parents = [connection.signal, session.controller.signal, ...[signal, requestSignal].filter((parent) => parent !== undefined)];
+      const result = await bounded(parents, async (abortSignal) => {
+        const initial = await pointer(session, abortSignal);
+        const verified = verifyNativeCaptureSource(initial, source, new Date());
+        const { admission } = verified;
+        const claims = await verifyToken(token, session.installed, abortSignal,
+          { audience, workloadId: controller.id, runId: admission.controllerRun.id, attempt: String(admission.controllerRun.attempt) });
+        const expires = Math.min(verified.expires, session.expires, Date.parse(transport.notAfter), claims.exp! * 1000);
+        const deadline = { expires, monotonicExpires: performance.now() + expires - Date.now() };
+        const data: ReceivedCaptureDelivery = {
+          identity, session, socket, source, deadline, acknowledgementDeadline: pending.deadline, requestSignal, ownerSignal: signal,
+          endpointPin: tlsSpkiSha256, claims, controllerId: controller.id, pointerSha256: initial.pointerSha256,
+          metadata: Object.freeze({ admissionSha256: verified.admissionSha256, publicEnvelopeSha256: admission.publicEnvelopeSha256, bodySha256 }),
+          acknowledgement: "ready", started: false
+        };
+        const refreshed = await refreshCaptureDelivery(data, abortSignal);
+        insist(workloadResponseActive(abortSignal, pending.deadline) && workloadResponseActive(abortSignal, deadline));
+        const admissionExpires = Date.parse(admission.expiresAt);
+        return { data, requireCurrent: refreshed.requireCurrent, id: admission.admissionId,
+          reservation: { expires: admissionExpires, monotonicExpires: performance.now() + admissionExpires - Date.now() } };
+      });
+      socket.removeListener("close", close);
+      listening = false;
+      result.requireCurrent();
+      requireNativeWorkloadSocket(socket, tlsSpkiSha256);
+      insist(!requestSignal?.aborted && !signal?.aborted && sessions.get(identity) === session
+        && workloadResponseActive(connection.signal, pending.deadline) && workloadResponseActive(session.controller.signal, result.data.deadline));
+      const reservations = captureDeliveryReservations.get(session) ?? new Map<string, NativeWorkloadDeadline>();
+      // This guard only deduplicates delivery in a live process; durable producer replay stays separate.
+      for (const [id, window] of reservations) {
+        if (window.expires <= Date.now() && window.monotonicExpires <= performance.now()) reservations.delete(id);
+      }
+      insist(!reservations.has(result.id) && reservations.size < 256);
+      reservations.set(result.id, result.reservation);
+      captureDeliveryReservations.set(session, reservations);
+      const delivery = Object.freeze({}) as PrivateNativeCaptureDelivery;
+      nativeCaptureDeliveries.set(delivery, result.data);
+      return delivery;
+    } catch { throw new PrivateIdentityError(); }
+    finally { if (listening && socket instanceof TLSSocket) socket.removeListener("close", close); }
+  };
+
+  const acknowledge = async (socket: TLSSocket, delivery: PrivateNativeCaptureDelivery) => {
+    const owned = nativeCaptureDeliveries.get(delivery);
+    insist(owned && owned.identity === identity && owned.socket === socket && owned.acknowledgement === "ready");
+    owned.acknowledgement = "attempted";
+    const connection = new AbortController();
+    const close = () => connection.abort();
+    const active = () => {
+      insist(sessions.get(identity) === session && !owned.requestSignal?.aborted && !signal?.aborted
+        && workloadResponseActive(connection.signal, owned.deadline)
+        && workloadResponseActive(session.controller.signal, owned.acknowledgementDeadline));
+      requireNativeWorkloadSocket(socket, owned.endpointPin);
+    };
+    socket.once("close", close);
+    try {
+      let refreshed: Awaited<ReturnType<typeof refreshCaptureDelivery>>;
+      try {
+        active();
+        refreshed = await bounded([connection.signal, session.controller.signal, ...[signal, owned.requestSignal].filter((parent) => parent !== undefined)],
+          (abortSignal) => refreshCaptureDelivery(owned, abortSignal));
+      } finally { socket.removeListener("close", close); }
+      refreshed.requireCurrent();
+      active();
+      owned.requireCurrent = refreshed.requireCurrent;
+      owned.acknowledgement = "accepted";
+      return controlWire(owned.metadata);
+    } catch { throw new PrivateIdentityError(); }
+  };
+  const requireHandoff = (delivery: PrivateNativeCaptureDelivery) => {
+    const owned = nativeCaptureDeliveries.get(delivery);
+    insist(owned && owned.identity === identity && owned.acknowledgement === "accepted" && owned.requireCurrent);
+    owned.requireCurrent();
+    insist(workloadResponseActive(session.controller.signal, owned.acknowledgementDeadline));
+  };
+  return Object.freeze({ origin, challenge, receive, acknowledge, requireHandoff });
+}
+
+declare const captureIntake: unique symbol;
+export interface PrivateNativeCaptureIntake { readonly [captureIntake]: true }
+const captureConnections = new WeakSet<TLSSocket>();
+declare const deliveredCaptureIntake: unique symbol;
+
+export interface PrivateNativeDeliveredCaptureIntake { readonly [deliveredCaptureIntake]: true }
+
+function requireCaptureSocket(socket: TLSSocket, pin: string) {
+  insist(socket instanceof TLSSocket && socket.encrypted && !socket.destroyed && socket.getProtocol());
+  const certificate = socket.getX509Certificate();
+  insist(certificate && createHash("sha256").update(certificate.publicKey.export({ type: "spki", format: "der" }))
+    .digest("hex") === pin);
+}
+
+/** Diagnostic ingress for an in-process signed source. Hosted delivery uses the owned admission handoff. */
+export function createPrivateNativeCaptureIngress(identity: PrivateRoleIdentity, source: NativeCaptureSource, signal?: AbortSignal) {
+  return createNativeCaptureProducerIngress<PrivateNativeCaptureIntake>(identity, source, signal);
+}
+
+/** Start the independent producer channel from the original authenticated controller delivery. */
+export function createPrivateNativeCaptureIngressFromDelivery(identity: PrivateRoleIdentity, delivery: PrivateNativeCaptureDelivery,
+  signal?: AbortSignal) {
+  const owned = nativeCaptureDeliveries.get(delivery);
+  insist(owned && owned.identity === identity && owned.acknowledgement === "accepted" && !owned.started && !signal?.aborted
+    && workloadResponseActive(owned.session.controller.signal, owned.deadline) && owned.requireCurrent);
+  owned.requireCurrent();
+  const ingress = createNativeCaptureProducerIngress<PrivateNativeDeliveredCaptureIntake>(identity, owned.source, signal, {
+    requireActive() {
+      owned.requireCurrent?.();
+      insist(sessions.get(identity) === owned.session && !owned.ownerSignal?.aborted
+        && workloadResponseActive(owned.session.controller.signal, owned.deadline));
+    },
+    refresh: (abortSignal) => refreshCaptureDelivery(owned, abortSignal),
+    deadline: owned.deadline, ownerSignal: owned.ownerSignal, controllerSocket: owned.socket
+  });
+  owned.started = true;
+  return ingress;
+}
+
+function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureIntake | PrivateNativeDeliveredCaptureIntake>(
+  identity: PrivateRoleIdentity, source: NativeCaptureSource, signal?: AbortSignal,
+  delivery?: { requireActive(): void; refresh(signal: AbortSignal): Promise<{ current: CurrentDeployment; requireCurrent(): void }>;
+    deadline: NativeWorkloadDeadline; ownerSignal: AbortSignal | undefined; controllerSocket: TLSSocket }) {
+  try {
+    const { session, binding } = payloadSession(identity, "capture");
+    const endpoint = binding.endpoints.find((entry) => entry.purpose === "capture");
+    insist(endpoint && binding.nativeStage && !signal?.aborted);
+    const { origin, tlsSpkiSha256 } = endpoint;
+    const requireSocket = (socket: TLSSocket) => {
+      if (delivery) {
+        insist(socket !== delivery.controllerSocket);
+        requireNativeWorkloadSocket(socket, tlsSpkiSha256);
+      } else requireCaptureSocket(socket, tlsSpkiSha256);
+    };
+    const sourceBytes = {
+      admission: snapshotBytes(source.admission, MAX_DOCUMENT),
+      signedPublicEnvelope: snapshotBytes(source.signedPublicEnvelope, PRIVATE_PROVENANCE_LIMITS.publicEnvelope)
+    };
+    type Pending = ReturnType<typeof captureChallengeRequest.parse> & { challengeId: string; nonce: string; origin: string; expires: number };
+    const challenges = new WeakMap<TLSSocket, Pending>();
+    const intakes = new WeakMap<Intake, { socket: TLSSocket; replay: NativeCaptureReplayIntent;
+      requireActive(): void; discard: () => void }>();
+    let claimed = false;
+
+    function challenge(socket: TLSSocket, request: Uint8Array) {
+      try {
+        payloadSession(identity, "capture"); requireSocket(socket);
+        delivery?.requireActive();
+        insist(!signal?.aborted && !claimed && !captureConnections.has(socket));
+        const input = captureChallengeRequest.parse(parsePrivateControl(request));
+        const pending = { ...input, origin, challengeId: randomUUID(), nonce: randomBytes(32).toString("base64"),
+          expires: Math.min(Date.now() + binding.policy.challengeMaxSeconds * 1000, session.expires) };
+        captureConnections.add(socket);
+        challenges.set(socket, pending);
+        return Object.freeze({ challengeId: pending.challengeId, nonce: pending.nonce, origin });
+      } catch { throw new PrivateIdentityError(); }
+    }
+
+    async function admit(socket: TLSSocket, body: NativeCaptureSubmission, requestSignal?: AbortSignal): Promise<Intake> {
+      let rejectedEvidence: Buffer | undefined;
+      try {
+        const started = handoffClock();
+        payloadSession(identity, "capture"); requireSocket(socket);
+        delivery?.requireActive();
+        const pending = challenges.get(socket);
+        insist(pending && started.wall < pending.expires && !claimed && !signal?.aborted && !requestSignal?.aborted);
+        challenges.delete(socket);
+        const owned = {
+          proof: snapshotBytes(body.proof, MAX_DOCUMENT), submission: snapshotBytes(body.submission, MAX_DOCUMENT),
+          evidence: snapshotBytes(body.evidence, PRIVATE_PROVENANCE_LIMITS.input)
+        };
+        rejectedEvidence = owned.evidence;
+        const proof = verifyCaptureProducer(session.installed, pending, owned, new Date(started.wall));
+        const deadline = Math.min(proof.expires, pending.expires, session.expires, delivery?.deadline.expires ?? Infinity);
+        const operationDeadline = Math.min(deadline, started.wall + DEADLINE);
+        const parents = [session.controller.signal, signal, requestSignal, delivery?.ownerSignal].filter((parent) => parent !== undefined);
+        const connection = new AbortController();
+        const close = () => connection.abort();
+        const remaining = Math.min(operationDeadline - handoffTime(started, handoffClock()),
+          delivery ? delivery.deadline.monotonicExpires - performance.now() : Infinity);
+        insist(remaining > 0);
+
+        let current: CurrentDeployment;
+        let requireCurrent: (() => void) | undefined;
+        socket.once("close", close);
+        try {
+          const result = await bounded([connection.signal, ...parents], async (abortSignal) => delivery
+            ? delivery.refresh(abortSignal) : { current: await fresh(session, abortSignal), requireCurrent: undefined }, remaining);
+          current = result.current;
+          requireCurrent = result.requireCurrent;
+        } finally {
+          socket.removeListener("close", close);
+        }
+
+        function liveTime() {
+          requireSocket(socket);
+          delivery?.requireActive();
+          requireCurrent?.();
+          insist(sessions.get(identity) === session && !claimed && !connection.signal.aborted
+            && parents.every((parent) => !parent.aborted));
+          const observed = handoffClock();
+          const effective = handoffTime(started, observed);
+          insist(observed.wall >= Date.parse(current.verifiedAt) && effective < operationDeadline);
+          return { wall: observed.wall, effective };
+        }
+
+        // No ownership is granted during provider checks or temporary listener cleanup.
+        const intake = Object.freeze({}) as Intake;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let discarded = false;
+        const discard = () => {
+          discarded = true;
+          intakes.delete(intake);
+          clearTimeout(timer);
+          owned.evidence.fill(0);
+          socket.removeListener("close", discard);
+          for (const parent of parents) parent.removeEventListener("abort", discard);
+        };
+        try {
+          socket.once("close", discard);
+          for (const parent of parents) parent.addEventListener("abort", discard, { once: true });
+          const { wall, effective } = liveTime();
+          const verified = verifyNativeCaptureScope(current, sourceBytes, pending, owned, new Date(wall));
+          let expires = Math.min(deadline, verified.expires);
+          if (effective > wall) {
+            expires = Math.min(expires, verifyNativeCaptureScope(current, sourceBytes, pending, owned, new Date(effective)).expires);
+          }
+          inspectCurrentDeployment(current, new Date(liveTime().effective));
+          const finalTime = liveTime().effective;
+          insist(!discarded && finalTime < expires);
+          timer = setTimeout(discard, Math.min(expires - finalTime,
+            delivery ? delivery.deadline.monotonicExpires - performance.now() : Infinity));
+          timer.unref();
+          const requireActive = () => {
+            requireSocket(socket);
+            delivery?.requireActive();
+            requireCurrent?.();
+            insist(!discarded && sessions.get(identity) === session && !connection.signal.aborted
+              && parents.every((parent) => !parent.aborted));
+            const observed = handoffClock();
+            const live = handoffTime(started, observed);
+            insist(observed.wall >= Date.parse(current.verifiedAt) && live < expires);
+            inspectCurrentDeployment(current, new Date(live));
+          };
+          intakes.set(intake, { socket, replay: verified.replay, requireActive, discard });
+          claimed = true;
+          rejectedEvidence = undefined;
+          return intake;
+        } catch (error) {
+          discard();
+          throw error;
+        }
+      } catch { throw new PrivateIdentityError(); }
+      finally { rejectedEvidence?.fill(0); }
+    }
+
+    return Object.freeze({
+      origin, challenge, admit,
+      /** Read the verified replay intent. A durable consumer is still required before encryption. */
+      readReplayIntent(socket: TLSSocket, intake: Intake) {
+        try {
+          const owned = intakes.get(intake);
+          insist(delivery && owned?.socket === socket);
+          owned.requireActive();
+          insist(intakes.get(intake) === owned && payloadSession(identity, "capture").session === session);
+          return owned.replay;
+        } catch { throw new PrivateIdentityError(); }
+      },
+      discard(socket: TLSSocket, intake: Intake) {
+        const owned = intakes.get(intake);
+        insist(owned?.socket === socket);
+        owned.discard();
+      }
+    });
+  } catch { throw new PrivateIdentityError(); }
+}
+
 function immutableObjectPolicy(session: Session, bucket: string, key: string, versionId: string | undefined,
   retainUntil?: string, includeConfig = true) {
   const { binding } = enrollment(session.installed);

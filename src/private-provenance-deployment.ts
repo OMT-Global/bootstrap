@@ -73,7 +73,7 @@ const workload = z.object({
 const principal = z.object({
   id: controlId, kind: z.enum(["requester", "producer", "authority", "workload"]), signingKeyFingerprint: controlDigest,
   transportKeyFingerprint: controlDigest.nullable(), repositoryIds: z.array(numericId).max(16),
-  categoryIds: z.array(controlCategory).max(3), purposeIds: z.array(controlPurpose).max(3)
+  categoryIds: z.array(controlCategory).max(3), purposeIds: z.array(controlPurpose).max(3), reviewerId: controlId.optional()
 }).strict();
 const origin = physicalText(512).refine((v) => {
   try {
@@ -242,6 +242,8 @@ function validateNativeEnrollment(binding: DeploymentBinding) {
     requireControl(binding.repositories.some((repo) => repo.id === target.repositoryId)
       && target.publisher.workloadId === publisher.id && target.publisher.appId === binding.github.publisherAppId
       && target.publisher.installationId === binding.github.installationId);
+    if (target.captureProducerId !== undefined) requireControl(binding.principals.some((actor) => actor.kind === "producer"
+      && actor.id === target.captureProducerId && actor.repositoryIds.includes(target.repositoryId)));
     if (!target.targetPolicy.ref.startsWith("refs/")) requireControl(target.targetPolicy.ref === target.targetPolicy.commit);
   }
 }
@@ -268,6 +270,7 @@ function validateAuthority(binding: DeploymentBinding, rootFingerprint: string, 
   unique(binding.workloads.map((w) => w.id));
   unique(binding.workloads.map((w) => w.purpose));
   unique(binding.principals.map((p) => p.id));
+  unique(binding.principals.flatMap((p) => p.reviewerId === undefined ? [] : [p.reviewerId]));
   for (const worker of binding.workloads) {
     requireControl(worker.id !== binding.admin.configOwnerId);
     const purpose = semanticPurpose[worker.purpose];
@@ -281,6 +284,7 @@ function validateAuthority(binding: DeploymentBinding, rootFingerprint: string, 
   }
   for (const actor of binding.principals) {
     unique(actor.repositoryIds); unique(actor.categoryIds); unique(actor.purposeIds);
+    if (actor.reviewerId !== undefined) requireControl(actor.kind === "producer" && actor.categoryIds.includes("review-summary"));
     if (actor.kind === "requester" || actor.kind === "producer") {
       requireControl(!binding.workloads.some((w) => w.id === actor.id) && actor.id !== binding.admin.configOwnerId
         && actor.repositoryIds.length > 0 && actor.categoryIds.length > 0 && actor.purposeIds.length > 0);

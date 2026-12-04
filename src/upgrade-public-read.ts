@@ -1,9 +1,20 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { isDeepStrictEqual } from "node:util";
+
+import { brokeredRepositoryRead, hasFleetReadBroker } from "./upgrade-read-channel.js";
+import { projectBrokerRead } from "./upgrade-read-projection.js";
+import { brokerReadLink, parseBrokerReadPath, type BrokerReadRequest } from "./upgrade-read-protocol.js";
 
 export class ObservationFailure extends Error {
   constructor(readonly code: string, readonly httpStatus?: number) { super(`Public observation stopped: ${code}.`); }
 }
+
+export function isGitHubReadRateLimit(response: Response): boolean {
+  return response.status === 429 || response.headers.get("x-ratelimit-remaining") === "0" ||
+    (response.status === 403 && response.headers.has("retry-after"));
+}
+
 export const record = (value: unknown): Record<string, unknown> => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new ObservationFailure("invalid-response");
   return value as Record<string, unknown>;
@@ -61,12 +72,36 @@ export class PublicObservationRead {
     const timer = setTimeout(() => { this.timeout = true; this.controller.abort(); }, Math.min(15000, this.deadline - performance.now()));
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined; let consumed = false;
     try {
+      if (this.token !== undefined && hasFleetReadBroker()) throw new ObservationFailure("invalid-input");
+      let publicDigestInput: { request: BrokerReadRequest; value: unknown; link: string | null } | undefined;
+      const brokered = brokeredRepositoryRead(path, paginated, this.controller.signal);
+      if (brokered) {
+        const { value, link, bytes } = await brokered;
+        this.check();
+        if (this.controller.signal.aborted) throw new ObservationFailure("aborted");
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 2 * 1024 ** 2) throw new ObservationFailure("response-limit");
+        this.receivedBytes += bytes;
+        if (this.receivedBytes > 64 * 1024 ** 2) throw new ObservationFailure("response-limit");
+        if ((link?.length ?? 0) > 8192 || !paginated && link) throw new ObservationFailure("pagination");
+        boundedValue(value);
+
+        const request = parseBrokerReadPath(path);
+        if (request.kind === "pull" || request.kind === "jobs" || request.kind === "check") {
+          // Existing evidence hashes include fields outside the authenticated projection.
+          // Compare against the same anonymous public document used to compute those hashes.
+          if (++this.requests > 500) throw new ObservationFailure("request-limit");
+          publicDigestInput = { request, value, link };
+        } else {
+          consumed = true;
+          return { value, link };
+        }
+      }
       const headers: Record<string, string> = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10", "User-Agent": "Bootstrap-Public-Observation" };
       if (this.token && (url.pathname.toLowerCase() === this.tokenScope || url.pathname.toLowerCase().startsWith(`${this.tokenScope}/`))) headers.Authorization = `Bearer ${this.token}`;
       const response = await fetch(url.href, { method: "GET", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", headers, signal: this.controller.signal });
       reader = response.body?.getReader(); this.check();
       if (response.url !== url.href || response.redirected) throw new ObservationFailure("invalid-response");
-      if (response.status !== 200) throw new ObservationFailure(response.status === 429 || response.headers.get("x-ratelimit-remaining") === "0" ? "rate-limit" : "http-error", response.status);
+      if (response.status !== 200) throw new ObservationFailure(isGitHubReadRateLimit(response) ? "rate-limit" : "http-error", response.status);
       const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim();
       if (!["application/json", "application/vnd.github+json"].includes(type ?? "")) throw new ObservationFailure("invalid-response");
       const length = response.headers.get("content-length");
@@ -83,7 +118,14 @@ export class PublicObservationRead {
       }
       consumed = true;
       const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
-      boundedValue(value); this.check(); return { value, link };
+      boundedValue(value);
+      if (publicDigestInput &&
+          (!isDeepStrictEqual(projectBrokerRead(publicDigestInput.request, value), publicDigestInput.value) ||
+           brokerReadLink(publicDigestInput.request, link) !== publicDigestInput.link)) {
+        throw new ObservationFailure("changed-evidence");
+      }
+      this.check();
+      return { value, link };
     } catch (error) {
       if (error instanceof ObservationFailure) throw error;
       this.check(); throw new ObservationFailure(consumed ? "invalid-response" : "transport");
@@ -99,11 +141,12 @@ export function repositoryPath(repository: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(repository)) throw new ObservationFailure("invalid-input");
   return `/repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
 }
-export async function publicRepository(read: PublicObservationRead, expected: { repository: string; id?: number; defaultBranch?: string }): Promise<{ repository: string; id: number; defaultBranch: string }> {
+export async function publicRepository(read: PublicObservationRead, expected: { repository: string; id?: number; defaultBranch?: string; requireActive?: boolean }): Promise<{ repository: string; id: number; defaultBranch: string }> {
   const value = record((await read.json(repositoryPath(expected.repository))).value);
   if (typeof value.full_name !== "string" || value.full_name.toLowerCase() !== expected.repository.toLowerCase() || value.private !== false || value.visibility !== "public" ||
     typeof value.default_branch !== "string" || value.default_branch.length < 1 || value.default_branch.length > 255 || /[\x00-\x20\x7f~^:?*[\]\\]/.test(value.default_branch) ||
     value.default_branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock")) || value.default_branch.includes("..") || value.default_branch.includes("@{")) throw new ObservationFailure("invalid-response");
+  if (expected.requireActive && (value.fork !== false || value.archived !== false || value.disabled !== false)) throw new ObservationFailure("changed-repository");
   const id = positiveId(value.id);
   if (expected.id !== undefined && expected.id !== id || expected.defaultBranch !== undefined && expected.defaultBranch !== value.default_branch) throw new ObservationFailure("changed-repository");
   return { repository: value.full_name, id, defaultBranch: value.default_branch };
@@ -134,8 +177,9 @@ export async function resolvePublicCommit(read: PublicObservationRead, repositor
 }
 
 type PublicTreeEntry = Readonly<{ path: string; mode: string; type: string; sha: string; size?: number }>;
-async function readTree(read: PublicObservationRead, prefix: string, tree: string): Promise<readonly PublicTreeEntry[]> {
-  const response = record((await read.json(`${prefix}/git/trees/${tree}`)).value);
+/** Verify the identity and entries of a complete Git tree. */
+export function verifyPublicTree(tree: string, input: unknown): readonly PublicTreeEntry[] {
+  const response = record(input);
   if (response.sha !== tree || response.truncated !== false || !Array.isArray(response.tree) || response.tree.length > 10000) throw new ObservationFailure("invalid-response");
   const entries = response.tree.map(record);
   const paths = new Set<string>();
@@ -151,6 +195,9 @@ async function readTree(read: PublicObservationRead, prefix: string, tree: strin
   if (createHash("sha1").update(`tree ${raw.length}\0`).update(raw).digest("hex") !== tree) throw new ObservationFailure("invalid-response");
   return Object.freeze(entries.map((entry) => Object.freeze({ path: String(entry.path), mode: String(entry.mode), type: String(entry.type), sha: String(entry.sha),
     ...(entry.size === undefined ? {} : { size: entry.size as number }) })));
+}
+async function readTree(read: PublicObservationRead, prefix: string, tree: string): Promise<readonly PublicTreeEntry[]> {
+  return verifyPublicTree(tree, (await read.json(`${prefix}/git/trees/${tree}`)).value);
 }
 function sourceParts(value: string, directory = false): string[] {
   const parts = directory && value === "" ? [] : value.split("/");

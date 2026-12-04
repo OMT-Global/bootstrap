@@ -3,6 +3,8 @@ import { performance } from "node:perf_hooks";
 import { parseDocument } from "yaml";
 
 import { normalizeManifest } from "./manifest.js";
+import { isGitHubReadRateLimit, ObservationFailure } from "./upgrade-public-read.js";
+import { brokeredRepositoryRead, hasFleetReadBroker } from "./upgrade-read-channel.js";
 
 export const PUBLIC_DISCOVERY_LIMITS = Object.freeze({
   pages: 10,
@@ -161,6 +163,19 @@ class PublicRead {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let consumed = false;
     try {
+      if (!anonymous && this.publicReadToken !== undefined && hasFleetReadBroker()) throw new DiscoveryFailure("invalid-input");
+      const brokered = anonymous ? undefined : brokeredRepositoryRead(path, paginated, this.controller.signal);
+      if (brokered) {
+        const { value, link, bytes } = await brokered;
+        this.check();
+        if (this.controller.signal.aborted) throw new DiscoveryFailure("aborted");
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > PUBLIC_DISCOVERY_LIMITS.responseBytes) throw new DiscoveryFailure("response-limit");
+        this.receivedBytes += bytes;
+        if (this.receivedBytes > PUBLIC_DISCOVERY_LIMITS.totalBytes) throw new DiscoveryFailure("total-byte-limit");
+        if ((link?.length ?? 0) > 8192 || !paginated && link) throw new DiscoveryFailure("pagination");
+        consumed = true;
+        return { value, link };
+      }
       const headers: Record<string, string> = {
         Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10", "User-Agent": "Bootstrap-Public-Discovery"
       };
@@ -173,7 +188,7 @@ class PublicRead {
       this.check();
       if (response.url !== url.href || response.redirected) throw new DiscoveryFailure("invalid-response");
       if (response.status !== 200) {
-        throw new DiscoveryFailure(response.status === 429 || response.headers.get("x-ratelimit-remaining") === "0" ? "rate-limit" : "http-error", response.status);
+        throw new DiscoveryFailure(isGitHubReadRateLimit(response) ? "rate-limit" : "http-error", response.status);
       }
       const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim();
       if (contentType !== "application/json" && contentType !== "application/vnd.github+json") throw new DiscoveryFailure("invalid-response");
@@ -204,6 +219,15 @@ class PublicRead {
     } catch (error) {
       if (error instanceof DiscoveryFailure) throw error;
       this.check();
+      if (error instanceof ObservationFailure) {
+        const code = error.code;
+        if (code === "invalid-input" || code === "aborted" || code === "deadline" || code === "transport" ||
+            code === "http-error" || code === "rate-limit" || code === "response-limit" || code === "request-limit" ||
+            code === "invalid-response" || code === "pagination" || code === "changed-repository") {
+          throw new DiscoveryFailure(code, error.httpStatus);
+        }
+        throw new DiscoveryFailure("invalid-response");
+      }
       throw new DiscoveryFailure(error instanceof SyntaxError || error instanceof TypeError && consumed ? "invalid-response" : "transport");
     } finally {
       clearTimeout(timer);

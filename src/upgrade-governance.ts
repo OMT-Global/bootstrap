@@ -6,6 +6,7 @@ import { discoverPublicManifests, type PublicManifestDiscovery } from "./upgrade
 import { observeManagedCi, readOwnedCiObservation } from "./upgrade-pilot-ci.js";
 import { observePublicPolicies, POLICY_PUBLISHER, readOwnedPolicyObservation, type PolicyObservation } from "./upgrade-policy.js";
 import { boundedValue, PublicObservationRead, publicHead, publicRepository, readPublicFile, record, repositoryPath, resolvePublicCommit } from "./upgrade-public-read.js";
+import { authorizeBrokerEvidence } from "./upgrade-read-channel.js";
 import { captureRuntimePolicy, freezeRuntimeValue, parseUpgradeRuntimeRequest, readRuntimePolicy, runtimeDemand as demand,
   runtimeDigest, type RuntimePolicy, type UpgradeRuntimeRequest } from "./upgrade-runtime-policy.js";
 import { extractPolicyStatements } from "./security-response-markdown.js";
@@ -43,6 +44,8 @@ async function mergedOutcome(policy: PolicyObservation, outcome: Outcome, origin
     return runtimeDigest(pr);
   };
   try {
+    await authorizeBrokerEvidence({ kind: "pilot", repository: repo.repository, id: repo.id, pull: outcome.pullNumber,
+      commits: [...new Set([original.sourceHead, outcome.candidateCommit, outcome.mergedCommit])] }, signal);
     const before = await check();
     const parse = (text: string) => {
       const document = parseDocument(text, { uniqueKeys: true, customTags: [], schema: "core" });
@@ -70,6 +73,8 @@ async function failedOutcome(outcome: FailedOutcome, original: Cohort["members"]
   const read = new PublicObservationRead(signal, original.repository);
   try {
     const repo = await publicRepository(read, { repository: original.repository, id: original.repositoryId });
+    await authorizeBrokerEvidence({ kind: "pilot", repository: repo.repository, id: repo.id, pull: outcome.pullNumber,
+      commits: [...new Set([original.sourceHead, outcome.candidateCommit, ...(outcome.mergedCommit ? [outcome.mergedCommit] : [])])] }, signal);
     const pr = record((await read.json(`${repositoryPath(repo.repository)}/pulls/${outcome.pullNumber}`)).value);
     demand(pr.number === outcome.pullNumber && pr.html_url === `https://github.com/${repo.repository}/pull/${outcome.pullNumber}` &&
       record(pr.head).sha === outcome.candidateCommit && record(pr.base).sha === original.sourceHead &&
@@ -86,6 +91,7 @@ async function acceptedAdr(entry: DecisionRecord, policy: RuntimePolicy, signal:
   try {
     const repo = await publicRepository(read, { repository: source.repository, id: source.repositoryId, defaultBranch: source.defaultBranch });
     const head = await publicHead(read, repo.repository, repo.defaultBranch);
+    await authorizeBrokerEvidence({ kind: "adr", repository: repo.repository, id: repo.id, commit: source.commit }, signal);
     if (head !== source.commit) {
       const comparison = record((await read.json(`${repositoryPath(repo.repository)}/compare/${source.commit}...${head}`)).value);
       demand(comparison.status === "ahead" && record(comparison.base_commit).sha === source.commit &&

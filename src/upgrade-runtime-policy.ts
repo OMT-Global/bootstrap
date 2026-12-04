@@ -5,6 +5,7 @@ import { z } from "zod";
 import { generatorSnapshot, type PublicGeneratorCapture } from "./upgrade-generator.js";
 import { copySnapshotFiles } from "./upgrade-git.js";
 import { boundedValue, ObservationFailure, PublicObservationRead, publicHead, publicRepository, readPublicFile, record } from "./upgrade-public-read.js";
+import { bindBrokerController } from "./upgrade-read-channel.js";
 import { runtimePolicyProjectionConflict, runtimePolicyProjectionSchema, type RuntimePolicyProjection } from "./upgrade-runtime-schema.js";
 
 export { governanceRole, type RuntimePolicyProjection } from "./upgrade-runtime-schema.js";
@@ -60,7 +61,10 @@ export async function captureRuntimePolicy(generator: PublicGeneratorCapture, op
     const current = await readPublicFile(read, repo.repository, generator.sourceCommit, "project.bootstrap.yaml", snapshot.tree);
     runtimeDemand(current.sha256 === sha && current.mode === file!.mode, "runtime-policy-changed");
     await publicRepository(read, repo);
-    runtimeDemand(await publicHead(read, repo.repository, repo.defaultBranch) === generator.sourceCommit, "controller-not-current"); read.check();
+    runtimeDemand(await publicHead(read, repo.repository, repo.defaultBranch) === generator.sourceCommit, "controller-not-current");
+    read.check();
+    await bindBrokerController({ ...repo, commit: generator.sourceCommit, manifestSha256: sha }, signal ?? AbortSignal.timeout(15_000));
+    read.check();
   } finally { await read.close(); }
   signal?.throwIfAborted();
   const handle = Object.freeze({ controllerCommit: generator.sourceCommit, projectionDigest: runtimeDigest(projection), ...read.stats });

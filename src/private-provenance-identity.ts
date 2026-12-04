@@ -1,3 +1,4 @@
+import { reserveNativeCaptureReplayMarkers } from "./private-provenance-native-capture-replay.js";
 import { NATIVE_CAPTURE_ADMISSION_ROUTE } from "./private-provenance-native-contract.js";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID, sign } from "node:crypto";
 import type { IncomingMessage } from "node:http";
@@ -577,6 +578,7 @@ async function refreshCaptureDelivery(delivery: ReceivedCaptureDelivery, signal:
     const source = verifyNativeCaptureSource(current, delivery.source, new Date(effective));
     insist(source.admissionSha256 === delivery.metadata.admissionSha256
       && source.admission.publicEnvelopeSha256 === delivery.metadata.publicEnvelopeSha256);
+    return effective;
   };
   requireCurrent();
   return { current, requireCurrent };
@@ -709,6 +711,8 @@ export function createPrivateNativeCaptureAdmissionIngress(identity: PrivateRole
 
 declare const captureIntake: unique symbol;
 export interface PrivateNativeCaptureIntake { readonly [captureIntake]: true }
+declare const captureReplayReservation: unique symbol;
+export interface PrivateNativeCaptureReplayReservation { readonly [captureReplayReservation]: true }
 const captureConnections = new WeakSet<TLSSocket>();
 declare const deliveredCaptureIntake: unique symbol;
 
@@ -723,7 +727,7 @@ function requireCaptureSocket(socket: TLSSocket, pin: string) {
 
 /** Diagnostic ingress for an in-process signed source. Hosted delivery uses the owned admission handoff. */
 export function createPrivateNativeCaptureIngress(identity: PrivateRoleIdentity, source: NativeCaptureSource, signal?: AbortSignal) {
-  return createNativeCaptureProducerIngress<PrivateNativeCaptureIntake>(identity, source, signal);
+  return createNativeCaptureProducerIngress<PrivateNativeCaptureIntake>(identity, source, signal).ingress;
 }
 
 /** Start the independent producer channel from the original authenticated controller delivery. */
@@ -733,7 +737,7 @@ export function createPrivateNativeCaptureIngressFromDelivery(identity: PrivateR
   insist(owned && owned.identity === identity && owned.acknowledgement === "accepted" && !owned.started && !signal?.aborted
     && workloadResponseActive(owned.session.controller.signal, owned.deadline) && owned.requireCurrent);
   owned.requireCurrent();
-  const ingress = createNativeCaptureProducerIngress<PrivateNativeDeliveredCaptureIntake>(identity, owned.source, signal, {
+  const { ingress, reserveReplay } = createNativeCaptureProducerIngress<PrivateNativeDeliveredCaptureIntake>(identity, owned.source, signal, {
     requireActive() {
       owned.requireCurrent?.();
       insist(sessions.get(identity) === owned.session && !owned.ownerSignal?.aborted
@@ -743,12 +747,12 @@ export function createPrivateNativeCaptureIngressFromDelivery(identity: PrivateR
     deadline: owned.deadline, ownerSignal: owned.ownerSignal, controllerSocket: owned.socket
   });
   owned.started = true;
-  return ingress;
+  return Object.freeze({ ...ingress, reserveReplay });
 }
 
 function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureIntake | PrivateNativeDeliveredCaptureIntake>(
   identity: PrivateRoleIdentity, source: NativeCaptureSource, signal?: AbortSignal,
-  delivery?: { requireActive(): void; refresh(signal: AbortSignal): Promise<{ current: CurrentDeployment; requireCurrent(): void }>;
+  delivery?: { requireActive(): void; refresh(signal: AbortSignal): Promise<{ current: CurrentDeployment; requireCurrent(): number }>;
     deadline: NativeWorkloadDeadline; ownerSignal: AbortSignal | undefined; controllerSocket: TLSSocket }) {
   try {
     const { session, binding } = payloadSession(identity, "capture");
@@ -767,8 +771,9 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
     };
     type Pending = ReturnType<typeof captureChallengeRequest.parse> & { challengeId: string; nonce: string; origin: string; expires: number };
     const challenges = new WeakMap<TLSSocket, Pending>();
-    const intakes = new WeakMap<Intake, { socket: TLSSocket; replay: NativeCaptureReplayIntent;
-      requireActive(): void; discard: () => void }>();
+    const intakes = new WeakMap<Intake, { socket: TLSSocket; replay: NativeCaptureReplayIntent; signal: AbortSignal;
+      requireActive(): number; refreshReplay(signal: AbortSignal): Promise<void>; discard: () => void;
+      reservation?: "attempted" | PrivateNativeCaptureReplayReservation }>();
     let claimed = false;
 
     function challenge(socket: TLSSocket, request: Uint8Array) {
@@ -810,7 +815,7 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
         insist(remaining > 0);
 
         let current: CurrentDeployment;
-        let requireCurrent: (() => void) | undefined;
+        let requireCurrent: (() => number) | undefined;
         socket.once("close", close);
         try {
           const result = await bounded([connection.signal, ...parents], async (abortSignal) => delivery
@@ -841,6 +846,7 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
           discarded = true;
           intakes.delete(intake);
           clearTimeout(timer);
+          connection.abort();
           owned.evidence.fill(0);
           socket.removeListener("close", discard);
           for (const parent of parents) parent.removeEventListener("abort", discard);
@@ -863,15 +869,30 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
           const requireActive = () => {
             requireSocket(socket);
             delivery?.requireActive();
-            requireCurrent?.();
             insist(!discarded && sessions.get(identity) === session && !connection.signal.aborted
               && parents.every((parent) => !parent.aborted));
             const observed = handoffClock();
-            const live = handoffTime(started, observed);
-            insist(observed.wall >= Date.parse(current.verifiedAt) && live < expires);
+            const live = Math.max(handoffTime(started, observed), requireCurrent?.() ?? 0);
+            const remaining = Math.min(expires - live, delivery ? delivery.deadline.monotonicExpires - observed.elapsed : Infinity);
+            insist(observed.wall >= Date.parse(current.verifiedAt) && remaining > 0);
             inspectCurrentDeployment(current, new Date(live));
+            return remaining;
           };
-          intakes.set(intake, { socket, replay: verified.replay, requireActive, discard });
+          const refreshReplay = async (abortSignal: AbortSignal) => {
+            insist(delivery && !abortSignal.aborted);
+            requireActive();
+            const refreshed = await delivery.refresh(abortSignal);
+            insist(!abortSignal.aborted);
+            requireActive();
+            const now = Math.max(handoffTime(started, handoffClock()), refreshed.requireCurrent());
+            const scope = verifyNativeCaptureScope(refreshed.current, sourceBytes, pending, owned, new Date(now));
+            insist(controlWire(scope.replay).equals(controlWire(verified.replay)));
+            expires = Math.min(expires, scope.expires);
+            current = refreshed.current;
+            requireCurrent = refreshed.requireCurrent;
+            requireActive();
+          };
+          intakes.set(intake, { socket, replay: verified.replay, signal: connection.signal, requireActive, refreshReplay, discard });
           claimed = true;
           rejectedEvidence = undefined;
           return intake;
@@ -883,7 +904,74 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
       finally { rejectedEvidence?.fill(0); }
     }
 
-    return Object.freeze({
+    async function reserveReplay(socket: TLSSocket, intake: Intake,
+      requestSignal?: AbortSignal): Promise<PrivateNativeCaptureReplayReservation> {
+      try {
+        const owned = intakes.get(intake);
+        insist(delivery && owned?.socket === socket && owned.reservation === undefined);
+        // Claim before inspecting socket methods, caller inputs or any asynchronous provider.
+        owned.reservation = "attempted";
+        insist(requestSignal === undefined || requestSignal instanceof AbortSignal);
+        const requireActive = () => {
+          insist(intakes.get(intake) === owned && !requestSignal?.aborted);
+          const remaining = owned.requireActive();
+          insist(intakes.get(intake) === owned && !requestSignal?.aborted);
+          return remaining;
+        };
+        const remaining = owned.requireActive();
+        requireActive();
+        const { accountId, buckets, keys } = binding.aws;
+        const parents = requestSignal ? [owned.signal, requestSignal] : [owned.signal];
+        await bounded(parents, async (abortSignal) => {
+          const requireOpen = () => {
+            insist(!abortSignal.aborted);
+            return requireActive();
+          };
+          await reserveNativeCaptureReplayMarkers(owned.replay, { bucket: buckets.state, accountId, serviceKey: keys.serviceArn },
+            async (_key, _version, execute, policy) => {
+              await owned.refreshReplay(abortSignal);
+              const phaseSignal = AbortSignal.any([abortSignal, AbortSignal.timeout(Math.ceil(requireOpen()))]);
+              const lease = await exchange(session, policy, phaseSignal);
+              let destroyed = false;
+              let cleanupFailed = false;
+              const destroy = () => {
+                if (destroyed) return;
+                destroyed = true;
+                try { lease.s3.destroy(); }
+                catch { cleanupFailed = true; }
+              };
+              let leaseSignal: AbortSignal | undefined;
+              try {
+                const leaseRemaining = Math.min(lease.expires - Date.now(), requireOpen());
+                insist(leaseRemaining > 0);
+                leaseSignal = AbortSignal.any([phaseSignal, AbortSignal.timeout(Math.ceil(leaseRemaining))]);
+                leaseSignal.addEventListener("abort", destroy, { once: true });
+                insist(!leaseSignal.aborted);
+                const result = await execute(lease.s3, leaseSignal, async (sendSignal) => {
+                  await owned.refreshReplay(sendSignal);
+                  requireOpen();
+                  insist(!sendSignal.aborted && Date.now() < lease.expires);
+                });
+                requireOpen();
+                insist(!leaseSignal.aborted && Date.now() < lease.expires);
+                return result;
+              } finally {
+                leaseSignal?.removeEventListener("abort", destroy);
+                destroy();
+                insist(!cleanupFailed);
+              }
+            }, requireOpen);
+          await owned.refreshReplay(abortSignal);
+          requireOpen();
+        }, remaining);
+        requireActive();
+        const reservation = Object.freeze({}) as PrivateNativeCaptureReplayReservation;
+        owned.reservation = reservation;
+        return reservation;
+      } catch { throw new PrivateIdentityError(); }
+    }
+
+    const ingress = Object.freeze({
       origin, challenge, admit,
       /** Read the verified replay intent. A durable consumer is still required before encryption. */
       readReplayIntent(socket: TLSSocket, intake: Intake) {
@@ -901,6 +989,7 @@ function createNativeCaptureProducerIngress<Intake extends PrivateNativeCaptureI
         owned.discard();
       }
     });
+    return { ingress, reserveReplay };
   } catch { throw new PrivateIdentityError(); }
 }
 

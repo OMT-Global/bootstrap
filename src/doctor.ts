@@ -108,14 +108,22 @@ export async function runDoctor(
         : `Shell-safe jobs resolve to [${runnerLabels.join(", ")}].`
   });
 
-  checks.push({
-    name: "CI shape",
-    status: "ok",
-    detail:
-      manifest.ci.additionalWorkflows.length === 0
-        ? `Standard CI shape uses ${requiredStatusChecksLabel(manifest)} for PR gating plus extended validation on ${manifest.project.defaultBranch}, nightly, and manual dispatch.`
-        : `Standard CI shape uses ${requiredStatusChecksLabel(manifest)} for PR gating plus adjunct repo-specific workflow lanes: ${additionalWorkflowsLabel(manifest)}.`
-  });
+  const ciShape = [`The manifest declares ${requiredStatusChecksLabel(manifest)} as required PR checks.`];
+  if (manifest.ci.workflows?.extendedValidation !== false) {
+    ciShape.push(`The standard extended workflow targets ${manifest.project.defaultBranch}, schedule ${manifest.ci.nightlyCron}, and manual dispatch.`);
+  }
+  if (manifest.ci.additionalWorkflows.length > 0) {
+    ciShape.push(`Additional workflow paths include ${additionalWorkflowsLabel(manifest)}.`);
+  }
+  checks.push({ name: "CI shape", status: "ok", detail: ciShape.join(" ") });
+
+  if (manifest.ci.macosCheck.enabled) {
+    checks.push({
+      name: "macOS check",
+      status: "warn",
+      detail: "ci.macosCheck is enabled. Producing a macOS result requires a separately configured provider. Verify its result on the candidate commit."
+    });
+  }
 
   for (const environmentName of ["stage", "prod"] as const) {
     const environment = manifest.environments[environmentName];

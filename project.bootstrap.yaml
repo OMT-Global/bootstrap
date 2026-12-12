@@ -1188,6 +1188,7 @@ github:
       owners:
         - "@jmcte"
         - "@athena-omt"
+        - "@pheidon"
   issueLabels:
     - name: area:frontend
       color: 0969da

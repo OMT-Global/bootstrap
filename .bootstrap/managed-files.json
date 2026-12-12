@@ -90,7 +90,7 @@
       "source": "bootstrap"
     },
     "CODEOWNERS": {
-      "sha256": "830a6a91d8c60c69797b41e39c05a32c887b023b35ee01de084544f814bb0cb0",
+      "sha256": "c42a80e0a715e3ebbac4a7a1fd8d1a3bc9aa70ff411acb481f5d185e88a71ed2",
       "source": "bootstrap"
     },
     "docs/bootstrap/codex-cloud-environment.md": {
@@ -134,7 +134,7 @@
       "source": "bootstrap"
     },
     "project.bootstrap.yaml": {
-      "sha256": "80b32709064be79acff702873b635dffe092a074d33083fc02a0493c06118562",
+      "sha256": "313f8de88da5b0f19d85a56ad6d6515940c65ec28d2e61b5e498c064b47c3a59",
       "source": "bootstrap"
     },
     "scripts/check-detect-secrets.sh": {

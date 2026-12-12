@@ -147,10 +147,22 @@ export async function payloadHarness(purpose: Purpose = "capture", hook?: Hook, 
     else if (url.endsWith("/attempts/2")) { phase = "attempt"; value = run; }
     else if (url.endsWith("/actions/runs/100")) { phase = "current"; value = run; }
     else if (url === prefix + "/pulls/44") { phase = "pull"; value = undefined; }
+    else if (url === prefix + "/git/ref/heads/main") {
+      phase = "base-ref"; value = { ref: "refs/heads/main", object: { type: "commit", sha: "d".repeat(40) } };
+    }
+    else if (url === "https://api.github.com/repos/fixture/fork") {
+      phase = "head-repo"; value = { id: 789, full_name: "fixture/fork", node_id: "fixture-fork", private: false, visibility: "public" };
+    }
+    else if (url === "https://api.github.com/repos/fixture/fork/git/ref/heads/fixture-branch") {
+      phase = "head-ref"; value = { ref: "refs/heads/fixture-branch", object: { type: "commit", sha: "c".repeat(40) } };
+    }
     else if (url === "https://api.github.com/graphql") { phase = "graphql"; value = undefined; }
     else throw new Error("Unexpected mocked URL");
     value = await hook?.(phase, structuredClone(value)) ?? value;
-    return value instanceof Response ? value : new Response(JSON.stringify(value), { status: 200 });
+    if (value instanceof Response) return value;
+    const response = new Response(JSON.stringify(value), { status: 200, headers: { date: new Date().toUTCString() } });
+    Object.defineProperty(response, "url", { value: url });
+    return response;
   }));
   vi.spyOn(STSClient.prototype, "send").mockImplementation(async function(this: STSClient, command: any, options: any) {
     stsCalls.push({ input: command.input, config: this.config, options });

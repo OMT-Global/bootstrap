@@ -68,6 +68,7 @@ type RecordData = { schemaVersion: 2; operationId: string; owner: string; sequen
 type StoredFile = { bytes: Buffer; stat: Stats };
 type Publisher = Readonly<{ workflowId: number; workflowSha: string; actorId: number }>;
 type AttemptData = { root: Directory; barrier: Directory; intent: PublicationAttemptIntent; operationId: string; owner: string;
+  operation: NativePrepublicationOperation;
   publisher: Publisher; stages: NativePublicationStage[]; files: Map<string, StoredFile>; record: RecordData;
   failed: boolean; busy: boolean; signal?: AbortSignal };
 const attempts = new WeakMap<PublicationAttempt, AttemptData>();
@@ -172,7 +173,7 @@ export async function claimPublicationAttempt(policy: RuntimePolicy, operation: 
     const storedIntent = await writeImmutable(barrier, "intent.json", intentBytes);
     const record: RecordData = { schemaVersion: 2, operationId, owner, sequence: 0, previousSha256: hash(intentBytes), phase: "ready", lastAttempt: "none" };
     const recordBytes = encode(record); const storedReady = await writeImmutable(barrier, "000-ready.json", recordBytes);
-    const value: AttemptData = { root, barrier, intent: parsed, operationId, owner, publisher, stages: [],
+    const value: AttemptData = { root, barrier, intent: parsed, operationId, operation, owner, publisher, stages: [],
       files: new Map([["intent.json", storedIntent], ["000-ready.json", storedReady]]),
       record, failed: false, busy: false, ...(signal ? { signal } : {}) };
     await audit(value); signal?.throwIfAborted();
@@ -189,6 +190,11 @@ async function transition(handle: PublicationAttempt, expected: PublicationAttem
   try {
     if (next !== "reconcile-required") value.signal?.throwIfAborted();
     demand(expected.includes(value.record.phase)); await audit(value);
+    if (next === "branch-write-attempted" || next === "pr-write-attempted") {
+      const current = await readNativePrepublicationOperation(value.operation);
+      demand(current.operationId === value.operationId && current.operationContextSha256 === value.intent.operationContextSha256);
+      value.signal?.throwIfAborted();
+    }
     const previous = [...value.files.values()].at(-1)!.bytes;
     const record: RecordData = { schemaVersion: 2, operationId: value.operationId, owner: value.owner, sequence: value.record.sequence + 1,
       previousSha256: hash(previous), phase: next,

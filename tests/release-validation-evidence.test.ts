@@ -7,7 +7,19 @@ import { describe, expect, it } from "vitest";
 import { verifyGitHubValidation } from "../src/release-validation-evidence.js";
 
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
-const zipProgram = `import io,json,sys,zipfile,stat\ns=json.load(sys.stdin); b=io.BytesIO()\nwith zipfile.ZipFile(b,'w',compression=zipfile.ZIP_DEFLATED) as z:\n for e in s:\n  i=zipfile.ZipInfo(e['name']); i.create_system=3; i.external_attr=((stat.S_IFLNK if e.get('symlink') else stat.S_IFREG)|0o600)<<16; i.compress_type=zipfile.ZIP_STORED if e.get('stored') else zipfile.ZIP_DEFLATED\n  z.writestr(i,e['data'])\nsys.stdout.buffer.write(b.getvalue())\n`;
+const zipProgram = `
+import json, stat, sys, zipfile
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    entries = json.load(source)
+with zipfile.ZipFile(sys.argv[2], "x") as archive:
+    for entry in entries:
+        member = zipfile.ZipInfo(entry["name"])
+        member.create_system = 3
+        member.external_attr = ((stat.S_IFLNK if entry.get("symlink") else stat.S_IFREG) | 0o600) << 16
+        member.compress_type = zipfile.ZIP_STORED if entry.get("stored") else zipfile.ZIP_DEFLATED
+        archive.writestr(member, entry["data"])
+`;
 type Entry = { name: string; data: string; symlink?: boolean; stored?: boolean };
 async function fixture(change?: (evidence: any, entries: Entry[]) => void) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "validation-evidence-")));
@@ -16,12 +28,24 @@ async function fixture(change?: (evidence: any, entries: Entry[]) => void) {
     checks: { validate_script: "passed", standard_checks: "passed" } };
   const entries: Entry[] = []; change?.(evidence, entries);
   if (!entries.length) entries.push({ name: "validation-evidence.json", data: JSON.stringify(evidence) });
-  const zip = execFileSync(pythonPath, ["-I", "-S", "-c", zipProgram], { input: JSON.stringify(entries), maxBuffer: 3 * 1024 * 1024 });
+  // Keep the large archive case off both synchronous child-process pipes.
+  const entriesPath = path.join(root, "entries.json");
+  const archivePath = path.join(root, "artifact.zip");
+  let zip: Buffer;
+  try {
+    await writeFile(entriesPath, JSON.stringify(entries), { flag: "wx", mode: 0o600 });
+    execFileSync(pythonPath, ["-I", "-S", "-c", zipProgram, entriesPath, archivePath], {
+      timeout: 10_000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "pipe"]
+    });
+    zip = await readFile(archivePath);
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
   const artifact = { id: 142, name: "release-evidence-validation", expired: false, digest: `sha256:${sha(zip)}`,
     workflow_run: { id: 140, repository_id: 100, head_repository_id: 100, head_sha: "c".repeat(40) } };
   const run = { id: 140, run_attempt: 2, workflow_id: 141, path: ".github/workflows/full-release-validation.yml", head_sha: "c".repeat(40),
     event: "workflow_dispatch", status: "completed", conclusion: "success", repository: { id: 100, full_name: "Example/repo" }, head_repository: { id: 100 } };
-  await writeFile(path.join(root, "artifact.zip"), zip);
   await writeFile(path.join(root, "artifact.json"), JSON.stringify(artifact));
   await writeFile(path.join(root, "attempt.json"), JSON.stringify(run));
   const ghPath = path.join(root, "gh");
@@ -44,7 +68,7 @@ async function fixture(change?: (evidence: any, entries: Entry[]) => void) {
   const input = { repository: "Example/repo", repositoryId: "100", runId: "140", workflowId: "141", workflowPath: run.path,
     workflowCommit: run.head_sha, targetCommit: evidence.target_sha === "b".repeat(40) ? evidence.target_sha : "b".repeat(40), token: "fabricated-token",
     pythonPath, pythonSha256: sha(await readFile(pythonPath)), ghPath, ghSha256: sha(await readFile(ghPath)), runtimeDir: root, fetchImpl };
-  return { input, requests, setProvider(fn: typeof altered) { altered = fn; }, cleanup: () => rm(root, { recursive: true, force: true }) };
+  return { input, archiveBytes: zip.length, requests, setProvider(fn: typeof altered) { altered = fn; }, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 describe("bounded authenticated full-validation evidence", () => {
   it("verifies real ZIP bytes and rechecks the selected run and artifact before later boundaries", async () => {
@@ -72,7 +96,11 @@ describe("bounded authenticated full-validation evidence", () => {
     ["duplicate member", (e: any, list: Entry[]) => { const x = { name: "validation-evidence.json", data: JSON.stringify(e) }; list.push(x,x); }],
     ["duplicate JSON key", (e: any, list: Entry[]) => { list.push({ name: "validation-evidence.json", data: JSON.stringify(e).replace('"schema_version":1', '"schema_version":1,"schema_version":1') }); }]
   ] as const)("rejects %s before returning a validation capability", async (_name, change) => {
-    const f = await fixture(change); try { await expect(verifyGitHubValidation(f.input)).rejects.toThrow(); } finally { await f.cleanup(); }
+    const f = await fixture(change);
+    try {
+      if (_name === "archive bound") expect(f.archiveBytes).toBeGreaterThan(1_048_576);
+      await expect(verifyGitHubValidation(f.input)).rejects.toThrow();
+    } finally { await f.cleanup(); }
   });
   it.each(["workflow", "failure", "inventory", "attempt"])("rejects authenticated %s mismatch", async (mode) => {
     const f = await fixture();

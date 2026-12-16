@@ -277,6 +277,59 @@ describe("one-repository native publication recovery bookkeeping", () => {
   });
 
   it.each([
+    ["branch", "governance"], ["branch", "operationId"], ["branch", "operationContextSha256"],
+    ["pull-request", "governance"], ["pull-request", "operationId"], ["pull-request", "operationContextSha256"],
+  ] as const)("withholds the %s intent when the owned %s changes", async (write, changed) => {
+    const root = await directory();
+    const policy = runtimePolicy(root);
+    const native = operation(policy);
+    const original = fixtures.get(native)!;
+    const attempt = await claimPublicationAttempt(policy, native);
+    handles.push(attempt);
+    await advanceNative(attempt);
+    if (write === "pull-request") {
+      await recordPublicationBranchAttempt(attempt);
+      await recordPublicationBranchObserved(attempt, { branch: envelope().branch, commitSha: envelope().candidateCommit });
+    }
+    const before = await readdir(barrier(root));
+    const lastAttempt = describePublicationAttempt(attempt).lastAttempt;
+    fixtures.set(native, () => {
+      if (changed === "governance") throw new Error("The pilot is no longer eligible");
+      return { ...(original() as object), [changed]: hex("f") };
+    });
+    const recordIntent = write === "branch" ? recordPublicationBranchAttempt : recordPublicationPullRequestAttempt;
+    await expect(recordIntent(attempt)).rejects.toThrow("manual reconciliation");
+    expect(await readdir(barrier(root))).toEqual(before);
+    expect(describePublicationAttempt(attempt)).toMatchObject({ phase: "reconcile-required", barrier: "retained", lastAttempt });
+    await expect(claim(root)).rejects.toThrow();
+  });
+
+  it("excludes a second intent and honors cancellation during the governance refresh", async () => {
+    const root = await directory();
+    const policy = runtimePolicy(root);
+    const native = operation(policy);
+    const abort = new AbortController();
+    const attempt = await claimPublicationAttempt(policy, native, { signal: abort.signal });
+    handles.push(attempt);
+    await advanceNative(attempt);
+    const original = fixtures.get(native)!;
+    let entered!: () => void;
+    let resume!: () => void;
+    const refreshing = new Promise<void>((resolve) => { entered = resolve; });
+    const pending = new Promise<void>((resolve) => { resume = resolve; });
+    fixtures.set(native, async () => { entered(); await pending; return original(); });
+    const intent = recordPublicationBranchAttempt(attempt);
+    await refreshing;
+    try {
+      await expect(recordPublicationBranchAttempt(attempt)).rejects.toThrow();
+      abort.abort();
+    } finally { resume(); }
+    await expect(intent).rejects.toThrow("manual reconciliation");
+    expect(await readdir(barrier(root))).not.toContain("007-branch-write-attempted.json");
+    expect(describePublicationAttempt(attempt)).toMatchObject({ phase: "reconcile-required", lastAttempt: "native-export" });
+  });
+
+  it.each([
     { branch: "codex/wrong", commitSha: envelope().candidateCommit }, { branch: envelope().branch, commitSha: "e".repeat(40) },
     { branch: envelope().branch, commitSha: envelope().candidateCommit, approved: true }
   ])("refuses a mismatched branch observation without releasing the barrier", async (observed) => {

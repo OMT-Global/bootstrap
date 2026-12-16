@@ -53,11 +53,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$RUNTIME_COMMIT" ]]
+          [[ "$(git rev-parse HEAD)" == "$RUNTIME_COMMIT" ]] || exit 1
           npm ci --ignore-scripts
           npm run build
 
       - name: Verify the configured publisher contract
+        # This read-only job never enters release-publish. Environment overrides
+        # must still be verified independently by the release approver.
+        env:
+          PUBLISHER_RUNTIME: ${{ vars.RELEASE_RUNTIME_COMMIT }}
         shell: bash
         run: |
           set -euo pipefail
@@ -78,6 +82,7 @@ jobs:
           const sha = /^[a-f0-9]{40}$/;
           check(sha.test(callerSha) && sha.test(runtimeSha), "commit identities");
           check(git(".bootstrap-release-runtime", "rev-parse", "HEAD").toString().trim() === runtimeSha, "runtime");
+          check(process.env.PUBLISHER_RUNTIME === runtimeSha, "publisher runtime not visible or different");
           function workflow(commit, name) {
             const bytes = git("release-target", "show", commit + ":.github/workflows/" + name + ".yml");
             return { data: YAML.parse(bytes.toString("utf8")), sha256: createHash("sha256").update(bytes).digest("hex") };
@@ -117,7 +122,22 @@ jobs:
             runtime.with.ref === expr("vars.RELEASE_RUNTIME_COMMIT") && runtime.with.path === probeRuntime.with.path &&
             runtime.with["persist-credentials"] === false && build.if === approved &&
             build["working-directory"] === probeRuntime.with.path, "approved runtime checkout and build");
+          const probeBuild = probe.steps.find(step => step.name === "Build reviewed verifier");
+          const expected = ["set -euo pipefail", '[[ "$(git rev-parse HEAD)" == "$RELEASE_RUNTIME_COMMIT" ]] || exit 1',
+            "npm ci --ignore-scripts", "npm run build", ""].join("\n");
+          check(fields(build) === "env,if,name,run,working-directory" &&
+            fields(build.env ?? {}) === "RELEASE_RUNTIME_COMMIT" &&
+            build.env.RELEASE_RUNTIME_COMMIT === expr("vars.RELEASE_RUNTIME_COMMIT") && build.run === expected &&
+            fields(probeBuild) === "name,run,shell,working-directory" && probeBuild.shell === "bash" &&
+            probeBuild["working-directory"] === build["working-directory"] &&
+            probeBuild.run === expected.replace("$RELEASE_RUNTIME_COMMIT", "$RUNTIME_COMMIT"),
+            "approved runtime build");
+          // Pin the entire reviewed publisher, including selector commands that can change
+          // tool resolution before checkout. Re-review the blob before updating this digest.
+          check(reusable.sha256 === "f5677ba4ad06b12a16a0a049b1936f8d47006ad58ea161ffc41ec94a438d939b",
+            "reviewed publisher changed");
           console.log(JSON.stringify({ observation: "release-publisher-contract", caller: callerSha,
+            scope: "visible configuration only", publish_environment_verified: false,
             caller_sha256: caller.sha256, reusable: pin, reusable_sha256: reusable.sha256,
             runner: labels[0], runtime: runtimeSha }));
           JS

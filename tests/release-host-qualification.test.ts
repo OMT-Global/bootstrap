@@ -17,29 +17,9 @@ const commit = "a".repeat(40), tree = "b".repeat(40);
 const run = (script: string, env: NodeJS.ProcessEnv, cwd?: string) =>
   spawnSync("bash", ["-c", script], { cwd, env: { PATH: process.env.PATH, ...env }, encoding: "utf8" });
 
-function syntheticPublisher() {
-  const expression = (body: string) => "$" + "{{ " + body + " }}";
-  const approved = "inputs.verify_existing_release || inputs.publish_new_source_release || inputs.promote_release_aliases";
-  return {
-    on: { workflow_call: { inputs: { runs_on: { default: '["ubuntu-latest"]' } } } },
-    jobs: { publish: {
-      "runs-on": expression(`fromJSON(inputs.runs_on || '["ubuntu-latest"]')`),
-      defaults: { run: { shell: "bash" } },
-      steps: [
-        { name: "Validate approved retry runtime selection", if: approved },
-        { uses: step("Checkout public release target as data").uses,
-          with: { ref: expression("inputs.tag"), "fetch-depth": 0,
-            path: expression("(" + approved + ") && 'release-target' || '.'"),
-            "persist-credentials": expression("!(" + approved + ")") } },
-        { name: "Checkout approved retry runtime", uses: step("Checkout reviewed verifier").uses, if: approved,
-          with: { repository: "OMT-Global/bootstrap", ref: expression("vars.RELEASE_RUNTIME_COMMIT"),
-            path: ".bootstrap-release-runtime", "persist-credentials": false } },
-        { "working-directory": ".bootstrap-release-runtime", if: approved },
-        { name: "Publish proven release artifact" },
-      ],
-    } },
-  };
-}
+// Use the reviewed publisher verbatim so the successful fixture exercises the real contract.
+const publisherSource = await readFile(new URL(".github/workflows/release-publish-reusable.yml", root), "utf8");
+const fixturePublisher = () => YAML.parse(publisherSource);
 
 function fixtureGit(cwd: string, ...args: string[]) {
   const result = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
@@ -49,9 +29,9 @@ function fixtureGit(cwd: string, ...args: string[]) {
 }
 
 async function withPublisherFixture(options: {
-  changePinned?: (publisher: ReturnType<typeof syntheticPublisher>) => void;
+  changePinned?: (publisher: ReturnType<typeof fixturePublisher>) => void;
   changeCallerRunner?: string;
-  changeWorkspace?: (publisher: ReturnType<typeof syntheticPublisher>) => void;
+  changeWorkspace?: (publisher: ReturnType<typeof fixturePublisher>) => void;
 }, test: (fixture: { base: string; pin: string; caller: string; runtime: string }) => void) {
   const base = await mkdtemp(path.join(os.tmpdir(), "bootstrap-publisher-contract-"));
   try {
@@ -67,14 +47,14 @@ async function withPublisherFixture(options: {
     await symlink(fileURLToPath(new URL("node_modules", root)), path.join(runtimeDir, "node_modules"), "dir");
 
     const reusable = path.join(workflows, "release-publish-reusable.yml");
-    const pinned = syntheticPublisher();
+    const pinned = fixturePublisher();
     options.changePinned?.(pinned);
-    await writeFile(reusable, JSON.stringify(pinned));
+    await writeFile(reusable, options.changePinned ? JSON.stringify(pinned) : publisherSource);
     fixtureGit(target, "add", ".");
     fixtureGit(target, "commit", "-qm", "fixture published reusable");
     const pin = fixtureGit(target, "rev-parse", "HEAD");
 
-    const workspace = syntheticPublisher();
+    const workspace = fixturePublisher();
     options.changeWorkspace?.(workspace);
     await writeFile(reusable, JSON.stringify(workspace));
     await writeFile(path.join(workflows, "release-host-qualification.yml"), JSON.stringify(qualification));
@@ -96,6 +76,7 @@ describe("release host qualification", () => {
     expect(job.permissions ?? qualification.permissions).toEqual({ contents: "read" });
     expect(job.if).toBe("github.repository == 'OMT-Global/bootstrap' && github.ref == 'refs/heads/main'");
     expect(job.environment).toBeUndefined();
+    expect(step("Verify the configured publisher contract").env.PUBLISHER_RUNTIME).toBe("${{ vars.RELEASE_RUNTIME_COMMIT }}");
     const checkouts = job.steps.filter((entry: { uses?: string }) => entry.uses);
     expect(checkouts).toHaveLength(2);
     expect(checkouts.map((entry: { with: { path: string } }) => entry.with.path)).toEqual(["release-target", ".bootstrap-release-runtime"]);
@@ -111,10 +92,11 @@ describe("release host qualification", () => {
       publisher.on.workflow_call.inputs.runs_on.default = otherRunner;
     } }, ({ base, pin, caller, runtime }) => {
       const script = step("Verify the configured publisher contract").run;
-      const result = run(script, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime }, base);
+      const result = run(script, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
       expect(result.status, result.stderr).toBe(0);
       expect(JSON.parse(result.stdout)).toMatchObject({
         observation: "release-publisher-contract", caller, reusable: pin, runner: "ubuntu-latest", runtime,
+        publish_environment_verified: false,
         caller_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
         reusable_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
       });
@@ -122,9 +104,48 @@ describe("release host qualification", () => {
     });
   });
 
+  it("requires the visible publisher runtime to match the checked-out verifier", async () => {
+    await withPublisherFixture({}, ({ base, caller, runtime }) => {
+      for (const configured of ["", commit]) {
+        const result = run(step("Verify the configured publisher contract").run,
+          { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: configured }, base);
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("contract mismatch: publisher runtime");
+      }
+    });
+  });
+
+  it.each(["command", "shell", "environment"])("refuses publisher selector drift: %s", async change => {
+    await withPublisherFixture({ changePinned: publisher => {
+      const selector = publisher.jobs.publish.steps[0];
+      if (change === "command") selector.run += 'echo /different/tools >> "$GITHUB_PATH"\n';
+      if (change === "shell") selector.shell = "sh";
+      if (change === "environment") selector.env.EXTRA = "changed";
+    } }, ({ base, caller, runtime }) => {
+      const result = run(step("Verify the configured publisher contract").run,
+        { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("contract mismatch: reviewed publisher");
+    });
+  });
+
+  it.each(["command", "shell", "environment"])("refuses publisher build drift: %s", async change => {
+    await withPublisherFixture({ changePinned: publisher => {
+      const build = publisher.jobs.publish.steps[3]!;
+      if (change === "command") build.run = build.run!.replace("npm ci --ignore-scripts", "npm ci");
+      if (change === "shell") Object.assign(build, { shell: "sh" });
+      if (change === "environment") Object.assign(build.env!, { NODE_ENV: "production" });
+    } }, ({ base, caller, runtime }) => {
+      const result = run(step("Verify the configured publisher contract").run,
+        { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("contract mismatch: approved runtime build");
+    });
+  });
+
   it("refuses a different effective caller runner", async () => {
     await withPublisherFixture({ changeCallerRunner: otherRunner }, ({ base, caller, runtime }) => {
-      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime }, base);
+      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("contract mismatch: effective runner");
     });
@@ -134,7 +155,7 @@ describe("release host qualification", () => {
     await withPublisherFixture({ changePinned: publisher => {
       publisher.on.workflow_call.inputs.runs_on.default = otherRunner;
     } }, ({ base, caller, runtime }) => {
-      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime }, base);
+      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("contract mismatch: effective runner");
     });
@@ -144,7 +165,7 @@ describe("release host qualification", () => {
     await withPublisherFixture({ changePinned: publisher => {
       publisher.jobs.publish.steps[1]!.uses = "actions/checkout@" + commit;
     } }, ({ base, caller, runtime }) => {
-      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime }, base);
+      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("contract mismatch: approved target checkout");
     });
@@ -154,7 +175,7 @@ describe("release host qualification", () => {
     await withPublisherFixture({ changePinned: publisher => {
       Object.assign(publisher.jobs.publish.steps[1]!.with!, { repository: "example/unexpected" });
     } }, ({ base, caller, runtime }) => {
-      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime }, base);
+      const result = run(step("Verify the configured publisher contract").run, { GITHUB_SHA: caller, RUNTIME_COMMIT: runtime, PUBLISHER_RUNTIME: runtime }, base);
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("contract mismatch: approved target checkout");
     });

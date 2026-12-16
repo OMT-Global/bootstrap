@@ -153,8 +153,8 @@ export async function payloadHarness(purpose: Purpose = "capture", hook?: Hook, 
     else if (url === "https://api.github.com/repos/fixture/fork") {
       phase = "head-repo"; value = { id: 789, full_name: "fixture/fork", node_id: "fixture-fork", private: false, visibility: "public" };
     }
-    else if (url === "https://api.github.com/repos/fixture/fork/git/ref/heads/fixture-branch") {
-      phase = "head-ref"; value = { ref: "refs/heads/fixture-branch", object: { type: "commit", sha: "c".repeat(40) } };
+    else if (url === "https://api.github.com/repos/fixture/fork/git/ref/heads/release%2Fv1.2.3%2Bbuild.4") {
+      phase = "head-ref"; value = { ref: "refs/heads/release/v1.2.3+build.4", object: { type: "commit", sha: "c".repeat(40) } };
     }
     else if (url === "https://api.github.com/graphql") { phase = "graphql"; value = undefined; }
     else throw new Error("Unexpected mocked URL");

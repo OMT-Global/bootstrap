@@ -460,10 +460,8 @@ async function observeSignablePullRequest(session: Session, expected: PublicPull
       && pr.base.ref === enrolled.baseRef.slice("refs/heads/".length) && sha(pr.base.sha)
       && pr.head?.sha === expected.commitSha && text(pr.head.ref, 255) && pr.head.repo?.private === false
       && text(pr.head.repo.node_id, 256) && text(pr.head.repo.full_name, 256));
-    const validBranch = (value: string) => Buffer.byteLength(`refs/heads/${value}`) <= 255
-      && /^[A-Za-z0-9_./-]+$/.test(value) && !value.includes("..") && !value.includes("@{")
-      && value.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock"));
-    insist(validBranch(pr.base.ref) && validBranch(pr.head.ref));
+    const branch = gateInventoryRequest.shape.baseRef;
+    insist(branch.safeParse(`refs/heads/${pr.base.ref}`).success && branch.safeParse(`refs/heads/${pr.head.ref}`).success);
     const headRepository = publicPullRequestContextSchema.shape.repository.parse(pr.head.repo.full_name);
     return { identity: { repositoryNodeId: native.node_id, headRepositoryNodeId: pr.head.repo.node_id, pullRequestNodeId: pr.node_id },
       pullId: id(pr.id), baseSha: pr.base.sha, baseRef: pr.base.ref, headRef: pr.head.ref,
@@ -573,7 +571,7 @@ async function withReviewedPublicProvenance<T>(identity: PrivateRoleIdentity, se
         signingCustody(session, "public-manifest");
         const signedAt = new Date().toISOString();
         const manifest = createPublicProvenance({ runId,
-          subject: { repository: expected.repository, commitSha: expected.commitSha, ref: `refs/pull/${expected.pullRequest}/head` },
+          subject: { repository: expected.repository, commitSha: expected.commitSha, baseSha: before.baseSha, ref: `refs/pull/${expected.pullRequest}/head` },
           execution: { workflow: "bootstrap-public-signer", createdAt: signedAt }, reviewers: before.reviewers });
         const value = sign(null, Buffer.from(signedProvenanceSigningPayload(manifest, signedAt), "utf8"), privateKey).toString("base64");
         const envelope = signedPublicProvenanceSchema.parse({ envelopeVersion: SIGNED_PROVENANCE_ENVELOPE_VERSION, manifest,
@@ -733,8 +731,9 @@ async function verifyOrdinaryArtifactContents(identity: PrivateRoleIdentity, sel
         && signedAt >= Math.max(Date.parse(key.notBefore), Date.parse(current.installed.binding.issuedAt))
         && signedAt <= currentTime());
       const observation = await observeSignablePullRequest(session, subject, abortSignal);
-      insist(observation.baseSha === expected.baseSha && observation.latestOpinionAt <= signedAt
-        && observation.reviewers.every((row) => row.state !== "changes_requested"));
+      // Both queue and gate use observeWorkloadPublicGitHubReviews for opinion eligibility.
+      insist(manifest.subject.baseSha === expected.baseSha && observation.baseSha === expected.baseSha
+        && observation.latestOpinionAt <= signedAt);
       const readUnique = async () => {
         const inventory = await readGateSharedHeadInventory(observation.enrolled, observation.gatePull, clock.skewMs,
           abortSignal, observation.reviewedHead);
@@ -744,7 +743,7 @@ async function verifyOrdinaryArtifactContents(identity: PrivateRoleIdentity, sel
       };
       const initialInventory = requireUniqueHead ? await readUnique() : undefined;
       const expectedManifest = createPublicProvenance({ runId: expected.runId,
-        subject: { repository: subject.repository, commitSha: subject.commitSha, ref: `refs/pull/${subject.pullRequest}/head` },
+        subject: { repository: subject.repository, commitSha: subject.commitSha, baseSha: observation.baseSha, ref: `refs/pull/${subject.pullRequest}/head` },
         execution: { workflow: "bootstrap-public-signer", createdAt: envelope.signature.signedAt },
         reviewers: observation.reviewers });
       insist(controlWire(manifest).equals(controlWire(expectedManifest)));

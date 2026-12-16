@@ -29,9 +29,9 @@ async function signerHarness(options: { hook?: Hook; noCustody?: boolean; wrongR
   const pr = { id: 444, number: 44, state: "open", draft: false, node_id: "fixture-pr",
     base: { repo: target, ref: "main", sha: "d".repeat(40) },
     head: { repo: { id: 789, private: false, node_id: headRepository.id, full_name: headRepository.nameWithOwner },
-      ref: "fixture-branch", sha: subject.commitSha } };
+      ref: "release/v1.2.3+build.4", sha: subject.commitSha } };
   const queriedPr = { id: "fixture-pr", number: 44, headRefOid: subject.commitSha, headRepository,
-    headRefName: "fixture-branch", baseRefOid: "d".repeat(40), baseRefName: "main", state: "OPEN", isDraft: false,
+    headRefName: "release/v1.2.3+build.4", baseRefOid: "d".repeat(40), baseRefName: "main", state: "OPEN", isDraft: false,
     author: { id: "fixture-author", login: "fixture-author" }, reviewDecision: "APPROVED",
     latestOpinionatedReviews: { totalCount: 1, nodes: [{ id: "fixture-review",
       author: { id: "fixture-reviewer", login: "fixture-reviewer" }, commit: { oid: subject.commitSha },
@@ -276,6 +276,17 @@ describe("PR public signer queue", () => {
   const queueVersion = "fixture/public+queue-\"version";
   const evidenceCalls = (h: Awaited<ReturnType<typeof signerHarness>>) =>
     h.s3Calls.filter(({ input }) => input.Bucket === "fabricated-evidence");
+
+  it("stops before queueing when a current opinion requests changes despite aggregate approval", async () => {
+    const h = await signerHarness();
+    const opinions = h.queriedPr.latestOpinionatedReviews;
+    opinions.nodes.push({ ...opinions.nodes[0]!, id: "another-review", state: "CHANGES_REQUESTED",
+      author: { id: "another-reviewer", login: "second-reviewer" } });
+    opinions.totalCount++;
+    await deny(queuePrivateRolePublicProvenance(await h.start(), subject));
+    expect(h.kms).not.toHaveBeenCalled();
+    expect(evidenceCalls(h)).toEqual([]);
+  });
 
   it.each(["base commit", "base branch", "head branch", "head repository", "closed", "draft"])(
     "denies a review response for a different PR slot: %s", async (change) => {
@@ -665,6 +676,17 @@ describe("gate verification of ordinary PR public artifact contents", () => {
     });
     await deny(verifyPrivateRoleUniquePullRequestArtifactContents(h.identity, h.selector, h.archive, caller.signal));
     expect(pages).toEqual([1, 1, 1, 1]);
+  });
+
+  it("requires a fresh signed record when the live PR and selector advance to a new base", async () => {
+    const next = "e".repeat(40);
+    const h = await artifactHarness({ gateHook: (phase, value) => {
+      if (phase === "pull") value.base.sha = next;
+      if (phase === "base-ref") value.object.sha = next;
+      if (phase === "graphql") value.data.repository.pullRequest.baseRefOid = next;
+      return value;
+    } });
+    await deny(verifyPrivateRolePublicArtifactContents(h.identity, { ...h.selector, baseSha: next }, h.archive));
   });
 
   it("accepts the independently observed PR and bytes from the original public-signer queue write", async () => {

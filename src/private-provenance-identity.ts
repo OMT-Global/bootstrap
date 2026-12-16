@@ -1,5 +1,7 @@
 import { reserveNativeCaptureReplayMarkers } from "./private-provenance-native-capture-replay.js";
-import { NATIVE_CAPTURE_ADMISSION_ROUTE } from "./private-provenance-native-contract.js";
+import { NATIVE_CAPTURE_ADMISSION_ROUTE, publicReadyVersion } from "./private-provenance-native-contract.js";
+import { gateInventoryRequest, readGateSharedHeadInventory } from "./private-provenance-gate-inventory.js";
+import { MAX_PUBLIC_ARTIFACT_ARCHIVE_BYTES, readPublicProvenanceArtifactEntry } from "./private-provenance-public-artifact-zip.js";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID, sign } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
@@ -20,7 +22,7 @@ import {
   verifyPrivateReadAuditSubmission, verifyPrivateReadDocuments,
   type PrivateApprovalStore, type PrivateReadDocuments, type PrivateReadObservation, type PrivateReadPorts, type PrivateReadRequest
 } from "./private-provenance-read.js";
-import { controlBase, controlDigest, controlHash, controlId, controlText, controlWire, parsePrivateControl,
+import { controlBase, controlDigest, controlHash, controlId, controlText, controlTime, controlWire, parsePrivateControl,
   verifyPrivateControl, type PrivateControlKey } from "./private-provenance-control.js";
 import {
   captureChallengeRequest, MAX_NATIVE_CAPTURE_DELIVERY, nativeCaptureDeliveryAck, parseNativeCaptureDelivery,
@@ -246,7 +248,8 @@ function sessionPolicy(installed: InstalledDeployment): string {
     } } }
   ] });
 }
-async function pointer(session: Session, signal: AbortSignal): Promise<CurrentDeployment> {
+async function pointer(session: Session, signal: AbortSignal, assertLive?: () => void): Promise<CurrentDeployment> {
+  assertLive?.();
   insist(!session.controller.signal.aborted && Date.now() < session.expires);
   const { binding } = enrollment(session.installed); const location = session.installed.configLocation;
   const output = await session.s3.send(new GetObjectCommand({ Bucket: location.bucket, Key: location.key,
@@ -255,6 +258,7 @@ async function pointer(session: Session, signal: AbortSignal): Promise<CurrentDe
   const destroy = () => { if (body && "destroy" in body && typeof body.destroy === "function") body.destroy(); };
   signal.addEventListener("abort", destroy, { once: true });
   try {
+    assertLive?.();
     insist(output.$metadata.httpStatusCode === 200 && Number.isSafeInteger(output.ContentLength)
       && output.ContentLength! > 0 && output.ContentLength! <= MAX_DOCUMENT
       && output.ServerSideEncryption === "aws:kms" && output.SSEKMSKeyId === binding.aws.keys.serviceArn
@@ -262,10 +266,12 @@ async function pointer(session: Session, signal: AbortSignal): Promise<CurrentDe
       && body && Symbol.asyncIterator in body);
     const parts: Buffer[] = []; let length = 0;
     for await (const chunk of body as AsyncIterable<Uint8Array>) {
+      assertLive?.();
       insist(!signal.aborted && chunk instanceof Uint8Array); length += chunk.byteLength;
       insist(length <= MAX_DOCUMENT); parts.push(Buffer.from(chunk));
     }
     const bytes = Buffer.concat(parts);
+    assertLive?.();
     insist(!signal.aborted && !session.controller.signal.aborted && Date.now() < session.expires
       && length === output.ContentLength && (output.ChecksumSHA256 === undefined
         || createHash("sha256").update(bytes).digest("base64") === output.ChecksumSHA256));
@@ -371,8 +377,9 @@ function custodyPolicy(session: Session, custody: ReturnType<typeof signingCusto
 const MAX_WRAPPED_SIGNER_BYTES = 6144;
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 
-async function readCustodyObject(session: Session, custody: ReturnType<typeof signingCustody>, signal: AbortSignal) {
+async function readCustodyObject(session: Session, custody: ReturnType<typeof signingCustody>, signal: AbortSignal, assertLive?: () => void) {
   const { binding } = enrollment(session.installed);
+  assertLive?.();
   const output = await session.s3.send(new GetObjectCommand({
     Bucket: binding.aws.buckets.custody, Key: custody.object, VersionId: custody.versionId,
     ExpectedBucketOwner: binding.aws.accountId, ChecksumMode: "ENABLED"
@@ -381,6 +388,7 @@ async function readCustodyObject(session: Session, custody: ReturnType<typeof si
   const destroy = () => { if (body && "destroy" in body && typeof body.destroy === "function") body.destroy(); };
   signal.addEventListener("abort", destroy, { once: true });
   try {
+    assertLive?.();
     insist(!signal.aborted && Date.now() < session.expires && output.$metadata.httpStatusCode === 200
       && output.VersionId === custody.versionId && output.ChecksumType === "FULL_OBJECT"
       && output.ServerSideEncryption === "aws:kms" && output.SSEKMSKeyId === binding.aws.keys.serviceArn
@@ -391,6 +399,7 @@ async function readCustodyObject(session: Session, custody: ReturnType<typeof si
     const bytes = Buffer.alloc(output.ContentLength!);
     let length = 0;
     for await (const chunk of body as AsyncIterable<Uint8Array>) {
+      assertLive?.();
       insist(!signal.aborted && Date.now() < session.expires && chunk instanceof Uint8Array
         && chunk.byteLength > 0 && length + chunk.byteLength <= bytes.length);
       bytes.set(chunk, length);
@@ -408,15 +417,18 @@ async function readCustodyObject(session: Session, custody: ReturnType<typeof si
 
 // Never expose an unwrapped key or a general signing function outside this module.
 async function unwrapSigningKey(session: Session, scoped: Session, kms: KMSClient | undefined,
-  custody: ReturnType<typeof signingCustody>, signal: AbortSignal) {
-  const ciphertext = await readCustodyObject(scoped, custody, signal);
+  custody: ReturnType<typeof signingCustody>, signal: AbortSignal,
+  ordinary?: { assertLive: () => void; refresh: (current: CurrentDeployment) => Promise<void> }) {
+  const ciphertext = await readCustodyObject(scoped, custody, signal, ordinary?.assertLive);
   const { binding } = enrollment(session.installed);
-  await pointer(session, signal);
+  const current = await pointer(session, signal, ordinary?.assertLive);
+  if (ordinary) { await ordinary.refresh(current); ordinary.assertLive(); }
   insist(kms && !signal.aborted && Date.now() < scoped.expires);
   const response = await kms.send(new DecryptCommand({ CiphertextBlob: ciphertext, KeyId: binding.aws.keys.custodyArn,
     EncryptionAlgorithm: "SYMMETRIC_DEFAULT", EncryptionContext: custody.context }), { abortSignal: signal });
   const plaintext = response.Plaintext;
   try {
+    ordinary?.assertLive();
     insist(!signal.aborted && Date.now() < scoped.expires && response.$metadata.httpStatusCode === 200
       && response.KeyId === binding.aws.keys.custodyArn && response.EncryptionAlgorithm === "SYMMETRIC_DEFAULT"
       && response.CiphertextForRecipient === undefined && plaintext instanceof Uint8Array
@@ -436,68 +448,312 @@ async function observeSignablePullRequest(session: Session, expected: PublicPull
   const enrolled = binding.repositories.find((repo) => repo.nameWithOwner === expected.repository);
   insist(enrolled);
   const root = `https://api.github.com/repos/${enrolled.nameWithOwner}`;
+  const clock: GitHubClock = { observed: 0, skewMs: binding.policy.clockSkewSeconds * 1000, requireFreshResponses: true };
   const baseMatches = (repo: Json) => repo && id(repo.id) === enrolled.id && repo.full_name === enrolled.nameWithOwner
     && repo.private === false && repo.owner && id(repo.owner.id) === enrolled.ownerId && text(repo.node_id, 256);
-  const native = await json(root, session.githubToken, signal);
+  const native = await json(root, session.githubToken, signal, undefined, clock);
   insist(baseMatches(native));
   const observe = async () => {
-    const pr = await json(`${root}/pulls/${expected.pullRequest}`, session.githubToken, signal);
+    const pr = await json(`${root}/pulls/${expected.pullRequest}`, session.githubToken, signal, undefined, clock);
     insist(pr.number === expected.pullRequest && pr.state === "open" && pr.draft === false
       && text(pr.node_id, 256) && baseMatches(pr.base?.repo) && pr.base.repo.node_id === native.node_id
       && pr.base.ref === enrolled.baseRef.slice("refs/heads/".length) && sha(pr.base.sha)
-      && pr.head?.sha === expected.commitSha && pr.head.repo?.private === false && text(pr.head.repo.node_id, 256));
+      && pr.head?.sha === expected.commitSha && text(pr.head.ref, 255) && pr.head.repo?.private === false
+      && text(pr.head.repo.node_id, 256) && text(pr.head.repo.full_name, 256));
+    const branch = gateInventoryRequest.shape.baseRef;
+    insist(branch.safeParse(`refs/heads/${pr.base.ref}`).success && branch.safeParse(`refs/heads/${pr.head.ref}`).success);
+    const headRepository = publicPullRequestContextSchema.shape.repository.parse(pr.head.repo.full_name);
     return { identity: { repositoryNodeId: native.node_id, headRepositoryNodeId: pr.head.repo.node_id, pullRequestNodeId: pr.node_id },
-      baseSha: pr.base.sha };
+      pullId: id(pr.id), baseSha: pr.base.sha, baseRef: pr.base.ref, headRef: pr.head.ref,
+      headRepository, headRepositoryId: id(pr.head.repo.id) };
   };
   const before = await observe();
-  const identity = before.identity;
+  const checkRef = async (repositoryRoot: string, branch: string, expectedSha: string) => {
+    const value = await json(`${repositoryRoot}/git/ref/heads/${encodeURIComponent(branch)}`, session.githubToken, signal, undefined, clock);
+    insist(value.ref === `refs/heads/${branch}` && value.object?.type === "commit" && value.object.sha === expectedSha);
+  };
+  const checkBase = () => checkRef(root, before.baseRef, before.baseSha);
+  const headRoot = `https://api.github.com/repos/${before.headRepository.split("/").map(encodeURIComponent).join("/")}`;
+  const checkHead = async () => {
+    const current = await json(headRoot, session.githubToken, signal, undefined, clock);
+    insist(id(current.id) === before.headRepositoryId && current.full_name === before.headRepository
+      && current.node_id === before.identity.headRepositoryNodeId && current.private === false && current.visibility === "public");
+    await checkRef(headRoot, before.headRef, expected.commitSha);
+  };
+  await checkBase();
+  await checkHead();
+  const identity = { ...before.identity, gateSlot: { headRepository: before.headRepository, baseRefOid: before.baseSha,
+    baseRefName: before.baseRef, headRefName: before.headRef, clockSkewMs: clock.skewMs } };
   const reviews = await observeWorkloadPublicGitHubReviews(expected, identity, session.githubToken, signal);
+  await checkHead();
+  await checkBase();
   insist(JSON.stringify(before) === JSON.stringify(await observe()));
-  return { reviewers: reviews.reviewers, snapshot: JSON.stringify({ ...before, reviews: reviews.snapshot }) };
+  const gatePull = { repositoryId: enrolled.id, pullNumber: expected.pullRequest, pullId: before.pullId,
+    pullNodeId: before.identity.pullRequestNodeId, baseRef: enrolled.baseRef, baseSha: before.baseSha,
+    headSha: expected.commitSha, headRepositoryId: before.headRepositoryId };
+  const reviewedHead = { repository: before.headRepository, ref: `refs/heads/${before.headRef}` };
+  return { reviewers: reviews.reviewers, latestOpinionAt: reviews.latestOpinionAt, enrolled, gatePull, reviewedHead,
+    baseSha: before.baseSha, snapshot: JSON.stringify({ ...before, reviews: reviews.snapshot }) };
 }
 
-/** Construct a v2 envelope only for current native approvals of the selected enrolled PR. */
-export async function signPrivateRolePublicProvenance(identity: PrivateRoleIdentity, selector: PublicPullRequestContext,
-  signal?: AbortSignal): Promise<Buffer> {
+type ReviewedPublicProvenance = {
+  session: Session; expected: PublicPullRequestContext; baseSha: string; runId: string; bytes: Buffer;
+  signal: AbortSignal; assertLive: () => void; narrowDeadline: (limit: number) => void; revalidate: () => Promise<void>;
+};
+
+// The signer and queue share a single owned deadline and the same authenticated PR observation.
+async function withReviewedPublicProvenance<T>(identity: PrivateRoleIdentity, selector: PublicPullRequestContext,
+  signal: AbortSignal | undefined, complete: (signed: ReviewedPublicProvenance) => T | Promise<T>): Promise<T> {
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const session = sessions.get(identity);
     insist(session && !session.controller.signal.aborted && Date.now() < session.expires);
     const expected = publicPullRequestContextSchema.parse(selector);
     const custody = signingCustody(session, "public-manifest");
-    return await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
-      await fresh(session, abortSignal);
+    const started = handoffClock();
+    const deadline = new AbortController();
+    let expiresAt = Math.min(session.expires, Date.parse(custody.key.notAfter), started.wall + 120_000);
+    let monotonicExpiresAt = started.elapsed + expiresAt - started.wall;
+    const remaining = () => {
+      const current = handoffClock();
+      monotonicExpiresAt = Math.min(monotonicExpiresAt, current.elapsed + expiresAt - handoffTime(started, current));
+      const duration = Math.floor(monotonicExpiresAt - current.elapsed);
+      insist(sessions.get(identity) === session && !session.controller.signal.aborted && !signal?.aborted
+        && !deadline.signal.aborted && duration > 0);
+      return duration;
+    };
+    const narrowDeadline = (limit: number) => {
+      insist(Number.isFinite(limit));
+      expiresAt = Math.min(expiresAt, limit);
+      const duration = remaining();
+      clearTimeout(deadlineTimer);
+      deadlineTimer = setTimeout(() => deadline.abort(), duration);
+    };
+    narrowDeadline(expiresAt);
+    const result = await bounded([session.controller.signal, deadline.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      const assertLive = () => { remaining(); insist(!abortSignal.aborted); };
+      const clock = (): GitHubClock => ({ observed: 0, skewMs: enrollment(session.installed).binding.policy.clockSkewSeconds * 1000,
+        requireFreshResponses: true });
+      const initial = await fresh(session, abortSignal, assertLive, clock());
+      narrowDeadline(Date.parse(initial.pointer.validUntil));
       const before = await observeSignablePullRequest(session, expected, abortSignal);
-      await fresh(session, abortSignal);
+      const refresh = async () => {
+        const current = await fresh(session, abortSignal, assertLive, clock());
+        insist(current.pointerSha256 === initial.pointerSha256);
+        narrowDeadline(Date.parse(current.pointer.validUntil));
+      };
+      const revalidate = async () => {
+        assertLive();
+        insist((await observeSignablePullRequest(session, expected, abortSignal)).snapshot === before.snapshot);
+        await refresh();
+        signingCustody(session, "public-manifest");
+        assertLive();
+      };
+      await refresh();
       const lease = await exchange(session, custodyPolicy(session, custody), abortSignal, true);
-      let result: Buffer;
+      let bytes: Buffer;
+      const runId = `gh-${session.runId}-${session.attempt}`;
       try {
+        narrowDeadline(lease.expires);
+        assertLive();
         const scoped = { ...session, ...lease };
-        await pointer(session, abortSignal);
-        const { privateKey, publicKey } = await unwrapSigningKey(session, scoped, lease.kms, custody, abortSignal);
-        await pointer(session, abortSignal);
-        insist(!abortSignal.aborted && Date.now() < lease.expires);
+        insist((await pointer(session, abortSignal, assertLive)).pointerSha256 === initial.pointerSha256);
+        const { privateKey, publicKey } = await unwrapSigningKey(session, scoped, lease.kms, custody, abortSignal, {
+          assertLive,
+          async refresh(current) {
+            insist(current.pointerSha256 === initial.pointerSha256);
+            await revalidate();
+            narrowDeadline(lease.expires);
+          }
+        });
+        insist((await pointer(session, abortSignal, assertLive)).pointerSha256 === initial.pointerSha256);
+        assertLive();
         signingCustody(session, "public-manifest");
         const signedAt = new Date().toISOString();
-        const manifest = createPublicProvenance({ runId: `gh-${session.runId}-${session.attempt}`,
-          subject: { repository: expected.repository, commitSha: expected.commitSha, ref: `refs/pull/${expected.pullRequest}/head` },
+        const manifest = createPublicProvenance({ runId,
+          subject: { repository: expected.repository, commitSha: expected.commitSha, baseSha: before.baseSha, ref: `refs/pull/${expected.pullRequest}/head` },
           execution: { workflow: "bootstrap-public-signer", createdAt: signedAt }, reviewers: before.reviewers });
         const value = sign(null, Buffer.from(signedProvenanceSigningPayload(manifest, signedAt), "utf8"), privateKey).toString("base64");
         const envelope = signedPublicProvenanceSchema.parse({ envelopeVersion: SIGNED_PROVENANCE_ENVELOPE_VERSION, manifest,
           signature: { algorithm: PROVENANCE_SIGNATURE_ALGORITHM, canonicalization: PROVENANCE_CANONICALIZATION_ID, publicKey,
             fingerprint: custody.key.fingerprint, signedAt, value } });
         verifySignedPublicProvenance(envelope, { trustedPublicKeys: [custody.key.publicJwk], expectedSubject: expected });
-        result = controlWire(envelope);
-        insist(result.byteLength <= PRIVATE_PROVENANCE_LIMITS.publicEnvelope);
+        bytes = controlWire(envelope);
+        insist(bytes.byteLength <= PRIVATE_PROVENANCE_LIMITS.publicEnvelope);
       } finally {
-        lease.kms?.destroy();
-        lease.s3.destroy();
+        try { lease.kms?.destroy(); } finally { lease.s3.destroy(); }
       }
-      const after = await observeSignablePullRequest(session, expected, abortSignal);
-      insist(before.snapshot === after.snapshot);
-      await fresh(session, abortSignal);
-      signingCustody(session, "public-manifest");
-      return result;
+      await revalidate();
+      return await complete({ session, expected, baseSha: before.baseSha, runId, bytes, signal: abortSignal, assertLive, narrowDeadline, revalidate });
     }, 120_000);
+    remaining();
+    return result;
+  } catch { throw new PrivateIdentityError(); }
+  finally { clearTimeout(deadlineTimer); }
+}
+
+/** Construct a v2 envelope only for current native approvals of the selected enrolled PR. */
+export async function signPrivateRolePublicProvenance(identity: PrivateRoleIdentity, selector: PublicPullRequestContext,
+  signal?: AbortSignal): Promise<Buffer> {
+  return withReviewedPublicProvenance(identity, selector, signal, ({ bytes }) => bytes);
+}
+
+/** Sign and conditionally queue only that invocation's public envelope. */
+export async function queuePrivateRolePublicProvenance(identity: PrivateRoleIdentity, selector: PublicPullRequestContext,
+  signal?: AbortSignal) {
+  return withReviewedPublicProvenance(identity, selector, signal, async (signed) => {
+    const { session, expected, baseSha, runId, bytes, signal, assertLive, narrowDeadline, revalidate } = signed;
+    const { binding } = enrollment(session.installed);
+    const envelopeSha256 = controlHash(bytes);
+    const reference = { Bucket: binding.aws.buckets.evidence, Key: `public-ready/${envelopeSha256}.json`,
+      ExpectedBucketOwner: binding.aws.accountId };
+    const resource = `arn:aws:s3:::${reference.Bucket}/${reference.Key}`;
+    const policy = JSON.stringify({ Version: "2012-10-17", Statement: [
+      { Effect: "Allow", Action: "s3:PutObject", Resource: resource, Condition: { StringEquals: {
+        "s3:if-none-match": "*", "s3:x-amz-server-side-encryption": "aws:kms",
+        "s3:x-amz-server-side-encryption-aws-kms-key-id": binding.aws.keys.serviceArn
+      } } },
+      { Effect: "Allow", Action: "kms:GenerateDataKey", Resource: binding.aws.keys.serviceArn, Condition: { StringEquals: {
+        "kms:ViaService": `s3.${REGION}.amazonaws.com`, "kms:CallerAccount": binding.aws.accountId,
+        "kms:EncryptionContext:aws:s3:arn": resource
+      } } }
+    ] });
+    assertLive();
+    const lease = await exchange(session, policy, signal);
+    let versionId: string;
+    try {
+      narrowDeadline(lease.expires);
+      await revalidate();
+      narrowDeadline(lease.expires);
+      assertLive();
+      const checksum = createHash("sha256").update(bytes).digest("base64");
+      const output = await lease.s3.send(new PutObjectCommand({ ...reference, Body: bytes, ContentLength: bytes.length,
+        ContentType: "application/json", ChecksumAlgorithm: "SHA256", ChecksumSHA256: checksum, IfNoneMatch: "*",
+        ServerSideEncryption: "aws:kms", SSEKMSKeyId: binding.aws.keys.serviceArn, BucketKeyEnabled: false }), { abortSignal: signal });
+      assertLive();
+      insist(output.$metadata.httpStatusCode === 200 && (output.$metadata.attempts === undefined || output.$metadata.attempts === 1)
+        && output.ChecksumSHA256 === checksum && output.ChecksumType === "FULL_OBJECT"
+        && output.ServerSideEncryption === "aws:kms" && output.SSEKMSKeyId === binding.aws.keys.serviceArn
+        && output.BucketKeyEnabled !== true && output.SSECustomerAlgorithm === undefined && output.SSECustomerKeyMD5 === undefined);
+      versionId = publicReadyVersion.parse(output.VersionId);
+      insist(Buffer.from(versionId, "utf8").toString("utf8") === versionId);
+    } finally { lease.s3.destroy(); }
+    await revalidate();
+    return Object.freeze({ ...expected, baseSha, runId, envelopeSha256, versionId });
+  });
+}
+
+/** Stable inventory for the explicit repository/PR/head under the enrolled verifier's current authority. */
+export async function observePrivateGateSharedHead(identity: PrivateRoleIdentity, input: unknown, signal?: AbortSignal) {
+  try {
+    const session = sessions.get(identity);
+    insist(session && enrollment(session.installed).workload.purpose === "gate-verifier");
+    const expected = gateInventoryRequest.parse(input);
+    const target = session.installed.binding.repositories.find((repo) => repo.id === expected.repositoryId);
+    insist(target && target.baseRef === expected.baseRef);
+    const started = handoffClock();
+    let expires = Math.min(session.expires, started.wall + 120_000);
+    const assertLive = () => insist(!signal?.aborted && !session.controller.signal.aborted &&
+      sessions.get(identity) === session && handoffTime(started, handoffClock()) < expires);
+    const result = await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      const skewMs = session.installed.binding.policy.clockSkewSeconds * 1000;
+      const clock: GitHubClock = { observed: 0, skewMs, requireFreshResponses: true };
+      const initial = await fresh(session, abortSignal, assertLive, clock);
+      expires = Math.min(expires, Date.parse(initial.pointer.validUntil));
+      assertLive();
+      const inventory = await readGateSharedHeadInventory(target, expected, skewMs, abortSignal);
+      assertLive();
+      const final = await fresh(session, abortSignal, assertLive, clock);
+      insist(final.pointerSha256 === initial.pointerSha256);
+      assertLive();
+      return inventory;
+    }, 120_000);
+    assertLive();
+    return result;
+  } catch { throw new PrivateIdentityError(); }
+}
+
+const artifactContentsSelector = publicPullRequestContextSchema.extend({
+  baseSha: z.string().regex(/^[0-9a-f]{40}$/),
+  runId: z.string().regex(/^gh-[1-9][0-9]{0,19}-[1-9][0-9]{0,19}$/),
+  envelopeSha256: controlDigest,
+  archiveSha256: controlDigest
+}).strict();
+
+type ArtifactContentsSelector = z.input<typeof artifactContentsSelector>;
+
+/** Inspect an ordinary PR archive, independently of the native check's repository-wide scope. */
+export function verifyPrivateRolePublicArtifactContents(identity: PrivateRoleIdentity,
+  selector: ArtifactContentsSelector, archive: Uint8Array, signal?: AbortSignal): Promise<void> {
+  return verifyOrdinaryArtifactContents(identity, selector, archive, false, signal);
+}
+
+/** Verify the archive in the context of the sole open PR at its head, across all base branches and forks. */
+export function verifyPrivateRoleUniquePullRequestArtifactContents(identity: PrivateRoleIdentity,
+  selector: ArtifactContentsSelector, archive: Uint8Array, signal?: AbortSignal): Promise<void> {
+  return verifyOrdinaryArtifactContents(identity, selector, archive, true, signal);
+}
+
+async function verifyOrdinaryArtifactContents(identity: PrivateRoleIdentity, selector: ArtifactContentsSelector,
+  archive: Uint8Array, requireUniqueHead: boolean, signal?: AbortSignal): Promise<void> {
+  try {
+    const session = sessions.get(identity);
+    insist(session && !signal?.aborted && !session.controller.signal.aborted && Date.now() < session.expires
+      && enrollment(session.installed).workload.purpose === "gate-verifier");
+    const expected = artifactContentsSelector.parse(selector);
+    const subject = { repository: expected.repository, pullRequest: expected.pullRequest, commitSha: expected.commitSha };
+    const copy = snapshotBytes(archive, MAX_PUBLIC_ARTIFACT_ARCHIVE_BYTES);
+    insist(controlHash(copy) === expected.archiveSha256);
+    const entry = `provenance/runs/${expected.commitSha}/${expected.runId}/public-envelope.json`;
+    const bytes = readPublicProvenanceArtifactEntry(copy, entry);
+    insist(controlHash(bytes) === expected.envelopeSha256);
+    const envelope = signedPublicProvenanceSchema.parse(parsePrivateControl(bytes, PRIVATE_PROVENANCE_LIMITS.publicEnvelope, 8));
+    const started = handoffClock();
+    const currentTime = () => handoffTime(started, handoffClock());
+    let expires = Math.min(session.expires, started.wall + 30_000);
+    const assertActive = () => insist(sessions.get(identity) === session && !session.controller.signal.aborted
+      && !signal?.aborted && currentTime() < expires);
+    await bounded([session.controller.signal, ...(signal ? [signal] : [])], async (abortSignal) => {
+      const assertLive = () => { assertActive(); insist(!abortSignal.aborted); };
+      const clock: GitHubClock = { observed: 0, skewMs: session.installed.binding.policy.clockSkewSeconds * 1000,
+        requireFreshResponses: true };
+      const current = await fresh(session, abortSignal, assertLive, clock);
+      expires = Math.min(expires, Date.parse(current.pointer.validUntil));
+      const signer = current.installed.binding.workloads.find((worker) => worker.purpose === "public-signer");
+      const key = current.installed.keys.find((candidate) => candidate.fingerprint === signer?.signingKeyFingerprint);
+      insist(signer && key && key.ownerId === signer.id && key.purpose === "public-manifest" && !key.nativeStage && !key.revoked);
+      expires = Math.min(expires, Date.parse(key.notAfter));
+      assertLive();
+      const manifest = verifySignedPublicProvenance(envelope, { trustedPublicKeys: [key.publicJwk], expectedSubject: subject });
+      const signedAt = Date.parse(controlTime.parse(envelope.signature.signedAt));
+      const signature = Buffer.from(envelope.signature.value, "base64");
+      insist(signature.length === 64 && signature.toString("base64") === envelope.signature.value
+        && signedAt >= Math.max(Date.parse(key.notBefore), Date.parse(current.installed.binding.issuedAt))
+        && signedAt <= currentTime());
+      const observation = await observeSignablePullRequest(session, subject, abortSignal);
+      // Both queue and gate use observeWorkloadPublicGitHubReviews for opinion eligibility.
+      insist(manifest.subject.baseSha === expected.baseSha && observation.baseSha === expected.baseSha
+        && observation.latestOpinionAt <= signedAt);
+      const readUnique = async () => {
+        const inventory = await readGateSharedHeadInventory(observation.enrolled, observation.gatePull, clock.skewMs,
+          abortSignal, observation.reviewedHead);
+        assertLive();
+        insist(inventory.status === "unique");
+        return inventory.inventorySha256;
+      };
+      const initialInventory = requireUniqueHead ? await readUnique() : undefined;
+      const expectedManifest = createPublicProvenance({ runId: expected.runId,
+        subject: { repository: subject.repository, commitSha: subject.commitSha, baseSha: observation.baseSha, ref: `refs/pull/${subject.pullRequest}/head` },
+        execution: { workflow: "bootstrap-public-signer", createdAt: envelope.signature.signedAt },
+        reviewers: observation.reviewers });
+      insist(controlWire(manifest).equals(controlWire(expectedManifest)));
+      assertLive();
+      insist((await observeSignablePullRequest(session, subject, abortSignal)).snapshot === observation.snapshot);
+      if (initialInventory !== undefined) insist(await readUnique() === initialInventory);
+      insist((await fresh(session, abortSignal, assertLive, clock)).pointerSha256 === current.pointerSha256);
+      assertLive();
+    }, 30_000);
+    assertActive();
   } catch { throw new PrivateIdentityError(); }
 }
 
@@ -1119,10 +1375,12 @@ function immutableObjectPolicy(session: Session, bucket: string, key: string, ve
     } } });
   return JSON.stringify(policy);
 }
-async function fresh(session: Session, signal: AbortSignal) {
+async function fresh(session: Session, signal: AbortSignal, assertLive?: () => void, clock?: GitHubClock) {
+  assertLive?.();
   insist(!signal.aborted && !session.controller.signal.aborted && Date.now() < session.expires);
-  await nativeContext(session, signal);
-  return await pointer(session, signal);
+  await nativeContext(session, signal, undefined, clock);
+  assertLive?.();
+  return await pointer(session, signal, assertLive);
 }
 /** Authenticate the local capture worker and verify the controller's record before accepting a producer submission. */
 export async function verifyPrivateRoleNativeCaptureAdmission(identity: PrivateRoleIdentity, bytes: Uint8Array,

@@ -96,6 +96,8 @@ const subjectSchema = z.object({
     .max(201)
     .refine((value) => !containsCredential(value), "Subject repository contains a credential-like literal."),
   commitSha: z.string().regex(shaPattern),
+  // Older manifests and non-PR producers do not include a reviewed base.
+  baseSha: z.string().regex(shaPattern).optional(),
   ref: publicText("Subject ref", 256)
 }).strict();
 

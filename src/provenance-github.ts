@@ -30,6 +30,11 @@ const responseSchema = z.object({
     id: nodeId,
     number: z.number().int(),
     headRefOid: z.string().regex(/^[0-9a-f]{40}$/),
+    headRefName: z.string().max(255).optional(),
+    baseRefOid: z.string().regex(/^[0-9a-f]{40}$/).optional(),
+    baseRefName: z.string().max(255).optional(),
+    state: z.enum(["OPEN", "CLOSED", "MERGED"]).optional(),
+    isDraft: z.boolean().optional(),
     headRepository: repository,
     author: actor,
     reviewDecision: z.literal("APPROVED"),
@@ -41,12 +46,13 @@ const responseSchema = z.object({
   }).strict() }).strict() }).strict()
 }).strict();
 
-// This fixed query is read-only; caller strings are variables, never query text or endpoints.
-const query = `query PublicProvenanceReviews($owner:String!,$name:String!,$number:Int!,$cursor:String) {
+// These read-only queries use fixed fields; caller strings are variables, never query text or endpoints.
+const reviewQuery = (includeGateSlot: boolean) => `query PublicProvenanceReviews($owner:String!,$name:String!,$number:Int!,$cursor:String) {
   repository(owner:$owner,name:$name) {
     id nameWithOwner isPrivate
     pullRequest(number:$number) {
       id number headRefOid headRepository { id nameWithOwner isPrivate }
+      ${includeGateSlot ? "headRefName baseRefOid baseRefName state isDraft" : ""}
       author { login ... on User { id } ... on Bot { id } }
       reviewDecision
       latestOpinionatedReviews(first:100,after:$cursor) {
@@ -59,6 +65,8 @@ const query = `query PublicProvenanceReviews($owner:String!,$name:String!,$numbe
     }
   }
 }`;
+const query = reviewQuery(false);
+const gateQuery = reviewQuery(true);
 
 async function readPage(context: PublicPullRequestContext, cursor: string | undefined, deadline: number): Promise<unknown> {
   const [owner, name] = context.repository.split("/");
@@ -117,6 +125,7 @@ interface ReviewIdentity {
   repositoryNodeId: string;
   headRepositoryNodeId: string;
   pullRequestNodeId: string;
+  gateSlot?: Readonly<{ headRepository: string; baseRefOid: string; baseRefName: string; headRefName: string; clockSkewMs: number }>;
 }
 async function collect(context: PublicPullRequestContext, deadline: number, read: ReadReviewPage,
   expected?: ReviewIdentity) {
@@ -136,6 +145,11 @@ async function collect(context: PublicPullRequestContext, deadline: number, read
     if (expected && (result.id !== expected.repositoryNodeId || pr.id !== expected.pullRequestNodeId
       || pr.headRepository.id !== expected.headRepositoryNodeId)) {
       throw new Error("GitHub review identity does not match the expected context.");
+    }
+    const slot = expected?.gateSlot;
+    if (slot && (pr.headRepository.nameWithOwner !== slot.headRepository || pr.headRefName !== slot.headRefName
+      || pr.baseRefName !== slot.baseRefName || pr.baseRefOid !== slot.baseRefOid || pr.state !== "OPEN" || pr.isDraft !== false)) {
+      throw new Error("GitHub review slot does not match the expected open PR.");
     }
     const { latestOpinionatedReviews: connection, ...prIdentity } = pr;
     const currentIdentity = canonicalizeProvenanceJson({ repositoryId: result.id, name: result.nameWithOwner, ...prIdentity, total: connection.totalCount });
@@ -157,7 +171,8 @@ async function collect(context: PublicPullRequestContext, deadline: number, read
   const ids = new Set<string>();
   const authors = new Set<string>();
   const logins = new Set<string>();
-  const reviewers: PublicProvenance["reviewers"] = [];
+  const reviewActors: Array<PublicProvenance["reviewers"][number] & { actorNodeId: string; reviewNodeId: string }> = [];
+  let latestOpinionAt = 0;
   for (const row of rows) {
     const login = row.author.login.toLowerCase();
     if (ids.has(row.id) || authors.has(row.author.id) || logins.has(login)) throw new Error("GitHub review identities are ambiguous.");
@@ -169,12 +184,15 @@ async function collect(context: PublicPullRequestContext, deadline: number, read
       if (row.state !== "COMMENTED") throw new Error("GitHub review is not independent of the PR author.");
       continue;
     }
-    reviewers.push({ login, state: row.state.toLowerCase() as "approved" | "changes_requested" | "commented" });
+    latestOpinionAt = Math.max(latestOpinionAt, Date.parse(row.submittedAt));
+    reviewActors.push({ login, state: row.state.toLowerCase() as "approved" | "changes_requested" | "commented",
+      actorNodeId: row.author.id, reviewNodeId: row.id });
   }
-  reviewers.sort((a, b) => a.login < b.login ? -1 : a.login > b.login ? 1 : 0);
+  reviewActors.sort((a, b) => a.login < b.login ? -1 : a.login > b.login ? 1 : 0);
+  const reviewers = reviewActors.map(({ login, state }) => ({ login, state }));
   if (!reviewers.some((row) => row.state === "approved")) throw new Error("GitHub has no independent approval at the expected head.");
   rows.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  return { reviewers, snapshot: canonicalizeProvenanceJson({ identity, rows }) };
+  return { reviewers, authorNodeId: authorId, reviewActors, latestOpinionAt, snapshot: canonicalizeProvenanceJson({ identity, rows }) };
 }
 
 /** A bounded observation of native GitHub reviews, not a permanent merge authorization. */
@@ -197,15 +215,21 @@ export async function resolvePublicGitHubReviewers(context: PublicPullRequestCon
 export async function observeWorkloadPublicGitHubReviews(context: PublicPullRequestContext,
   identity: ReviewIdentity, token: string, signal: AbortSignal) {
   const expected = publicPullRequestContextSchema.parse(context);
+  const freshClockSkewMs = identity.gateSlot?.clockSkewMs;
+  if (freshClockSkewMs !== undefined && (!Number.isSafeInteger(freshClockSkewMs) || freshClockSkewMs < 1)) {
+    throw new Error("GitHub review clock skew is invalid.");
+  }
   const [owner, name] = expected.repository.split("/");
+  const endpoint = "https://api.github.com/graphql";
   const read: ReadReviewPage = async (cursor, deadline) => {
     const timeout = Math.min(30_000, Math.floor(deadline - performance.now()));
     if (timeout <= 0 || signal.aborted) throw new Error("GitHub review lookup exceeded its deadline.");
     const abortSignal = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-    const response = await fetch("https://api.github.com/graphql", {
+    const response = await fetch(endpoint, {
       method: "POST", redirect: "error", signal: abortSignal, cache: "no-store",
       headers: { authorization: `Bearer ${token}`, accept: "application/json", "content-type": "application/json" },
-      body: JSON.stringify({ query, variables: { owner, name, number: expected.pullRequest, cursor } })
+      body: JSON.stringify({ query: identity.gateSlot ? gateQuery : query,
+        variables: { owner, name, number: expected.pullRequest, cursor } })
     });
     if (response.status !== 200 || response.redirected || !response.body) {
       void response.body?.cancel().catch(() => {});
@@ -217,6 +241,18 @@ export async function observeWorkloadPublicGitHubReviews(context: PublicPullRequ
     const cancel = () => { void reader.cancel().catch(() => {}); };
     abortSignal.addEventListener("abort", cancel, { once: true });
     try {
+      if (abortSignal.aborted || performance.now() >= deadline) {
+        throw new Error("GitHub review lookup was interrupted.");
+      }
+      if (freshClockSkewMs !== undefined) {
+        const date = response.headers.get("date");
+        const age = response.headers.get("age");
+        const observedAt = Date.parse(date ?? "");
+        if (response.url !== endpoint || (age !== null && age !== "0") || !Number.isFinite(observedAt)
+          || new Date(observedAt).toUTCString() !== date || Math.abs(Date.now() - observedAt) > freshClockSkewMs) {
+          throw new Error("GitHub review response is stale or unavailable.");
+        }
+      }
       for (;;) {
         const row = await reader.read();
         if (abortSignal.aborted) throw new Error("GitHub review lookup was interrupted.");

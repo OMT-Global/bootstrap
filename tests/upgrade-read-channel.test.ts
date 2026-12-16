@@ -10,7 +10,7 @@ import {
   authorizeBrokerEvidence, bindBrokerController, brokeredRepositoryRead, hasFleetReadBroker,
   serveFleetReadBroker, withFleetReadBroker, type BrokerEndpoint, type BrokerEvidenceLocator
 } from "../src/upgrade-read-channel.js";
-import { ObservationFailure } from "../src/upgrade-public-read.js";
+import { ObservationFailure, PublicObservationRead } from "../src/upgrade-public-read.js";
 
 const repository = "OMT-Global/bootstrap";
 const path = `/repos/${repository}`;
@@ -90,6 +90,23 @@ describe("owned public-read broker channel", () => {
     expect(handler.read).toHaveBeenCalledWith({ repository, kind: "repository" }, false, expect.any(AbortSignal));
     expect(handler.close).toHaveBeenCalledOnce();
     expect(hasFleetReadBroker()).toBe(false);
+  });
+
+  it("refuses a freshness-sensitive observation inside a fleet broker session", async () => {
+    const { client, broker } = await pair();
+    const handler = endpoint();
+    const serving = serveFleetReadBroker(broker, handler);
+    const signal = new AbortController().signal;
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected direct request"));
+    try {
+      await withFleetReadBroker(client, signal, async () => {
+        const read = new PublicObservationRead(signal, repository, undefined, 30_000);
+        try { await expect(read.json(path)).rejects.toMatchObject({ code: "invalid-input" }); }
+        finally { await read.close(); }
+      });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); await serving; }
+    expect(handler.read).not.toHaveBeenCalled();
   });
 
   it("dispatches exact evidence locators and declines them when the broker has no handler", async () => {

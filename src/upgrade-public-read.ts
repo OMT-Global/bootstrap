@@ -50,8 +50,10 @@ export class PublicObservationRead {
   private timeout = false;
   private token: string | undefined;
   private readonly tokenScope: string;
-  constructor(private readonly parent: AbortSignal | undefined, repository: string, token?: string) {
+  constructor(private readonly parent: AbortSignal | undefined, repository: string, token?: string,
+    private readonly freshClockSkewMs?: number) {
     if (token !== undefined && (typeof token !== "string" || token.length < 20 || token.length > 4096 || !/^[A-Za-z0-9._~+/-]+={0,2}$/.test(token))) throw new ObservationFailure("invalid-input");
+    if (freshClockSkewMs !== undefined && (!Number.isSafeInteger(freshClockSkewMs) || freshClockSkewMs < 1)) throw new ObservationFailure("invalid-input");
     this.tokenScope = repositoryPath(repository).toLowerCase();
     this.token = token; parent?.addEventListener("abort", this.onAbort, { once: true });
   }
@@ -72,7 +74,8 @@ export class PublicObservationRead {
     const timer = setTimeout(() => { this.timeout = true; this.controller.abort(); }, Math.min(15000, this.deadline - performance.now()));
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined; let consumed = false;
     try {
-      if (this.token !== undefined && hasFleetReadBroker()) throw new ObservationFailure("invalid-input");
+      // Broker projections carry no GitHub Date or Age headers for a freshness-sensitive gate.
+      if ((this.token !== undefined || this.freshClockSkewMs !== undefined) && hasFleetReadBroker()) throw new ObservationFailure("invalid-input");
       let publicDigestInput: { request: BrokerReadRequest; value: unknown; link: string | null } | undefined;
       const brokered = brokeredRepositoryRead(path, paginated, this.controller.signal);
       if (brokered) {
@@ -98,10 +101,18 @@ export class PublicObservationRead {
       }
       const headers: Record<string, string> = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10", "User-Agent": "Bootstrap-Public-Observation" };
       if (this.token && (url.pathname.toLowerCase() === this.tokenScope || url.pathname.toLowerCase().startsWith(`${this.tokenScope}/`))) headers.Authorization = `Bearer ${this.token}`;
-      const response = await fetch(url.href, { method: "GET", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", headers, signal: this.controller.signal });
+      const response = await fetch(url.href, { method: "GET", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", headers,
+        ...(this.freshClockSkewMs === undefined ? {} : { cache: "no-store" }), signal: this.controller.signal });
       reader = response.body?.getReader(); this.check();
       if (response.url !== url.href || response.redirected) throw new ObservationFailure("invalid-response");
       if (response.status !== 200) throw new ObservationFailure(isGitHubReadRateLimit(response) ? "rate-limit" : "http-error", response.status);
+      if (this.freshClockSkewMs !== undefined) {
+        const date = response.headers.get("date");
+        const age = response.headers.get("age");
+        const observed = Date.parse(date ?? "");
+        if (!Number.isFinite(observed) || new Date(observed).toUTCString() !== date || (age !== null && age !== "0")
+          || Math.abs(Date.now() - observed) > this.freshClockSkewMs) throw new ObservationFailure("stale-response");
+      }
       const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim();
       if (!["application/json", "application/vnd.github+json"].includes(type ?? "")) throw new ObservationFailure("invalid-response");
       const length = response.headers.get("content-length");

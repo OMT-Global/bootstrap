@@ -49,7 +49,7 @@ describe("Bootstrap MIT adoption and factual dependency notices", () => {
       "commander@14.0.3",
       "commonmark@0.31.2",
       "entities@3.0.1",
-      "jose@6.2.18",
+      "jose@6.3.1",
       "mdurl@1.0.1",
       "minimist@1.2.8",
       "spdx-license-list@6.12.0",

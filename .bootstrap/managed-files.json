@@ -134,7 +134,7 @@
       "source": "bootstrap"
     },
     "project.bootstrap.yaml": {
-      "sha256": "1dab5bf304856eba546bf114dc6e366b974cfda224ad80ec9fb8b6e3a2a4c2ff",
+      "sha256": "0e99dfc3fb061a9246a7a49ea07b202d70f2fa2ce8b05bef348758f319517444",
       "source": "bootstrap"
     },
     "scripts/check-detect-secrets.sh": {
@@ -202,7 +202,7 @@
       "source": "bootstrap"
     },
     "THIRD_PARTY_NOTICES.md": {
-      "sha256": "fa4515cac3b1d62e8714e333122e1ee3392bad3d4735a5632b4d9a35f2f24a1e",
+      "sha256": "678d7e73f78456ef35ffd31dc3da4915b00f6eba423460e2dfe684ee02e728bb",
       "source": "bootstrap"
     }
   }

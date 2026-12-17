@@ -1,0 +1,188 @@
+name: Qualify Bootstrap release host
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_commit:
+        description: Full public Bootstrap commit to read
+        required: true
+        type: string
+      target_tree:
+        description: Independently selected Git tree for that commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.repository == 'OMT-Global/bootstrap' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TARGET_COMMIT: ${{ inputs.target_commit }}
+      TARGET_TREE: ${{ inputs.target_tree }}
+      RUNTIME_COMMIT: 48d835ac9a6fc0a25e21afbbd0cb263c804bb61c
+    steps:
+      - name: Validate object identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ && "$TARGET_TREE" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Checkout public release target as data
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: OMT-Global/bootstrap
+          ref: ${{ inputs.target_commit }}
+          fetch-depth: 0
+          path: release-target
+          persist-credentials: false
+
+      - name: Checkout reviewed verifier
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: OMT-Global/bootstrap
+          ref: ${{ env.RUNTIME_COMMIT }}
+          path: .bootstrap-release-runtime
+          persist-credentials: false
+
+      - name: Build reviewed verifier
+        working-directory: .bootstrap-release-runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$RUNTIME_COMMIT" ]] || exit 1
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Verify the configured publisher contract
+        # This read-only job never enters release-publish. Environment overrides
+        # must still be verified independently by the release approver.
+        env:
+          PUBLISHER_RUNTIME: ${{ vars.RELEASE_RUNTIME_COMMIT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { execFileSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { createRequire } from "node:module";
+
+          const YAML = createRequire(new URL("./.bootstrap-release-runtime/package.json", import.meta.url))("yaml");
+          const callerSha = process.env.GITHUB_SHA;
+          const runtimeSha = process.env.RUNTIME_COMMIT;
+          function check(ok, detail) {
+            if (!ok) throw new Error("Publication host contract mismatch: " + detail);
+          }
+          function git(checkout, ...args) {
+            return execFileSync("git", ["--no-replace-objects", "-C", checkout, ...args], { maxBuffer: 65536 });
+          }
+          const sha = /^[a-f0-9]{40}$/;
+          check(sha.test(callerSha) && sha.test(runtimeSha), "commit identities");
+          check(git(".bootstrap-release-runtime", "rev-parse", "HEAD").toString().trim() === runtimeSha, "runtime");
+          check(process.env.PUBLISHER_RUNTIME === runtimeSha, "publisher runtime not visible or different");
+          function workflow(commit, name) {
+            const bytes = git("release-target", "show", commit + ":.github/workflows/" + name + ".yml");
+            return { data: YAML.parse(bytes.toString("utf8")), sha256: createHash("sha256").update(bytes).digest("hex") };
+          }
+
+          // The full target checkout also contains the dispatch commit and the published reusable pin.
+          // Never substitute the reusable file at the dispatch commit for the pinned blob.
+          const caller = workflow(callerSha, "release-publish");
+          const probe = workflow(callerSha, "release-host-qualification").data.jobs.qualify;
+          const callerJob = caller.data.jobs.publish;
+          const pin = /^OMT-Global\/bootstrap\/\.github\/workflows\/release-publish-reusable\.yml@([a-f0-9]{40})$/.exec(callerJob.uses)?.[1];
+          check(pin && git("release-target", "rev-parse", pin + "^{commit}").toString().trim() === pin, "reusable pin");
+          const reusable = workflow(pin, "release-publish-reusable");
+          const publish = reusable.data.jobs.publish;
+          const defaultLabels = /^\$\{\{\s*fromJSON\(\s*inputs\.runs_on\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$/.exec(publish["runs-on"])?.[1];
+          check(defaultLabels, "runner expression");
+          const labels = JSON.parse((callerJob.with?.runs_on ?? reusable.data.on.workflow_call.inputs.runs_on.default) || defaultLabels);
+          check(Array.isArray(labels) && labels.length === 1 && labels[0] === probe["runs-on"] &&
+            publish.defaults?.run?.shell === "bash" && !publish.container && !publish.services &&
+            !publish.env && !reusable.data.env, "effective runner and shell");
+
+          const [select, target, runtime, build, operation] = publish.steps;
+          const [probeTarget, probeRuntime] = probe.steps.filter(step => step.uses);
+          const approved = "inputs.verify_existing_release || inputs.publish_new_source_release || inputs.promote_release_aliases";
+          const expr = value => "$" + "{{ " + value + " }}";
+          const fields = value => Object.keys(value).sort().join(",");
+          check(select.name === "Validate approved retry runtime selection" && select.if === approved &&
+            operation.name === "Publish proven release artifact", "steps before the approved operation");
+          check(target.uses === probeTarget.uses && fields(target) === "uses,with" &&
+            fields(target.with) === "fetch-depth,path,persist-credentials,ref" &&
+            target.with.ref === expr("inputs.tag") && target.with["fetch-depth"] === probeTarget.with["fetch-depth"] &&
+            target.with.path === expr("(" + approved + ") && 'release-target' || '.'") &&
+            target.with["persist-credentials"] === expr("!(" + approved + ")"), "approved target checkout");
+          check(runtime.uses === probeRuntime.uses && fields(runtime) === "if,name,uses,with" &&
+            fields(runtime.with) === "path,persist-credentials,ref,repository" &&
+            runtime.if === approved && runtime.with.repository === "OMT-Global/bootstrap" &&
+            runtime.with.ref === expr("vars.RELEASE_RUNTIME_COMMIT") && runtime.with.path === probeRuntime.with.path &&
+            runtime.with["persist-credentials"] === false && build.if === approved &&
+            build["working-directory"] === probeRuntime.with.path, "approved runtime checkout and build");
+          const probeBuild = probe.steps.find(step => step.name === "Build reviewed verifier");
+          const expected = ["set -euo pipefail", '[[ "$(git rev-parse HEAD)" == "$RELEASE_RUNTIME_COMMIT" ]] || exit 1',
+            "npm ci --ignore-scripts", "npm run build", ""].join("\n");
+          check(fields(build) === "env,if,name,run,working-directory" &&
+            fields(build.env ?? {}) === "RELEASE_RUNTIME_COMMIT" &&
+            build.env.RELEASE_RUNTIME_COMMIT === expr("vars.RELEASE_RUNTIME_COMMIT") && build.run === expected &&
+            fields(probeBuild) === "name,run,shell,working-directory" && probeBuild.shell === "bash" &&
+            probeBuild["working-directory"] === build["working-directory"] &&
+            probeBuild.run === expected.replace("$RELEASE_RUNTIME_COMMIT", "$RUNTIME_COMMIT"),
+            "approved runtime build");
+          // Pin the entire reviewed publisher, including selector commands that can change
+          // tool resolution before checkout. Re-review the blob before updating this digest.
+          check(reusable.sha256 === "f5677ba4ad06b12a16a0a049b1936f8d47006ad58ea161ffc41ec94a438d939b",
+            "reviewed publisher changed");
+          console.log(JSON.stringify({ observation: "release-publisher-contract", caller: callerSha,
+            scope: "visible configuration only", publish_environment_verified: false,
+            caller_sha256: caller.sha256, reusable: pin, reusable_sha256: reusable.sha256,
+            runner: labels[0], runtime: runtimeSha }));
+          JS
+
+      - name: Observe release host tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh_path="$(realpath "$(command -v gh)")"
+          python_path="$(realpath "$(command -v python3)")"
+          [[ "${gh_path##*/}" == gh ]]
+          "$python_path" -I -S - "$gh_path" "$python_path" <<'PY'
+          import hashlib, json, os, stat, sys
+          if sys.implementation.name != "cpython" or sys.version_info < (3, 12) or os.name != "posix":
+              raise SystemExit("POSIX CPython 3.12 or newer is required")
+          tools = {}
+          for name, path in zip(("gh", "python"), sys.argv[1:], strict=True):
+              with open(path, "rb") as stream:
+                  before = os.fstat(stream.fileno())
+                  if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o111 or not 0 < before.st_size <= 256 * 1024**2:
+                      raise SystemExit("Executable is outside runtime bounds")
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  after = os.stat(path, follow_symlinks=False)
+                  if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                      raise SystemExit("Executable changed during measurement")
+              tools[name] = {"path": path, "sha256": digest}
+          print(json.dumps({"observation": "release-host-tools", "image": os.environ["ImageOS"],
+                            "image_version": os.environ["ImageVersion"], "tools": tools}))
+          PY
+
+      - name: Capture public source with reviewed verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { realpath } from "node:fs/promises";
+          import path from "node:path";
+          import { capturePublicGenerator } from "./.bootstrap-release-runtime/dist/upgrade-generator.js";
+          const workspace = await realpath(process.env.GITHUB_WORKSPACE);
+          const target = path.join(workspace, "release-target");
+          if (await realpath(target) !== target) throw new Error("Unexpected target path");
+          const captured = await capturePublicGenerator(target, process.env.TARGET_COMMIT);
+          if (captured.sourceCommit !== process.env.TARGET_COMMIT || captured.tree !== process.env.TARGET_TREE) {
+            throw new Error("Captured target differs from selected commit or tree");
+          }
+          console.log(JSON.stringify({ observation: "release-source-capture", runtime: process.env.RUNTIME_COMMIT,
+            target: captured.sourceCommit, tree: captured.tree, source_sha256: captured.sourceSha256 }));
+          JS

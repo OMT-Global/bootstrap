@@ -21,6 +21,27 @@ async function runPinCheck(workflow: string) {
 }
 
 describe("check-action-pins", () => {
+  it("keeps the CodeQL init and analyze pins aligned across both workflows", async () => {
+    const versions = new Set<string>();
+    for (const file of ["security.yml", "security-pr.yml"]) {
+      const workflow: { jobs: { codeql: { steps: { uses?: string }[] } } } = parse(
+        await readFile(path.join(".github", "workflows", file), "utf8"),
+      );
+      const actions = workflow.jobs.codeql.steps
+        .map((step) => step.uses)
+        .filter((uses): uses is string => !!uses?.startsWith("github/codeql-action/"));
+      expect(actions.map((uses) => uses.split("@")[0]), file).toEqual([
+        "github/codeql-action/init",
+        "github/codeql-action/analyze",
+      ]);
+      for (const uses of actions) {
+        expect(uses, file).toMatch(/^github\/codeql-action\/(init|analyze)@[a-f0-9]{40}$/);
+        versions.add(uses.split("@")[1]);
+      }
+    }
+    expect(versions.size, "CodeQL versions differ across workflows").toBe(1);
+  });
+
   it("keeps CodeQL actions in each security job on the same immutable version", async () => {
     for (const file of ["security.yml", "security-pr.yml"]) {
       const workflow: { jobs: Record<string, { steps?: { uses?: string }[] }> } = parse(

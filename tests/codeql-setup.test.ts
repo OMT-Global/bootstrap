@@ -23,8 +23,8 @@ const scanningAvailabilityWaiver: PolicyException = {
   rationale: "Synthetic temporary provider-availability fixture.", approvedBy: "synthetic-independent-reviewer",
   issue: "#63", permanent: false, expiresAt: "2099-01-01"
 };
-// Preserves the read-only SBOM baseline; the paired CodeQL pins are now v4.39.4.
-const reviewedSecurityWithReadOnlySbomSha256 = "b3a3e79c3a0d8cdd3b14f55f9fa4736eb4a1d2cdc2d5486a7e0dcb65ffd07f11";
+// Preserves the read-only SBOM baseline; the paired CodeQL pins are now v4.39.5.
+const reviewedSecurityWithReadOnlySbomSha256 = "c2aebf33b699d345d34b0eae4a8ad4e10728ee540fa469a67870bd936ebeff85";
 
 function input(ci: Record<string, unknown> = {}) {
   return {

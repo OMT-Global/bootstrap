@@ -10,6 +10,7 @@ import { publicationRepositoryBlocked } from "./upgrade-publication-state.js";
 import { ObservationFailure, PublicObservationRead, publicHead, publicRepository, resolvePublicCommit } from "./upgrade-public-read.js";
 import { captureRuntimePolicy, missingRuntimeConfiguration, parseUpgradeRuntimeRequest, readRuntimePolicy } from "./upgrade-runtime-policy.js";
 import type { FleetUpgradePlanEntry } from "./upgrades.js";
+import { buildBoundComparisonView, type BoundComparisonView } from "./upgrade-bound-view.js";
 
 const REQUEST_BYTES = 64 * 1024;
 const PLAN_DEADLINE_MS = 300_000;
@@ -25,6 +26,7 @@ type GovernedUpgradeReport = BlockedReport | (typeof reportScope & {
   plan: FleetUpgradePlanEntry;
   independentReview: "pending";
   publicationBlockers: string[];
+  policyEvidence?: BoundComparisonView;
 });
 type PilotCiReport = {
   repository: string;
@@ -39,7 +41,7 @@ function blocked(reason: string): BlockedReport {
 }
 
 /** Read the enrolled public fleet and plan one selected repository without preparing or publishing a candidate. */
-export async function runGovernedUpgrade(input: unknown, options: { signal?: AbortSignal } = {}): Promise<GovernedUpgradeReport> {
+export async function runGovernedUpgrade(input: unknown, options: { signal?: AbortSignal; policyEvidence?: boolean } = {}): Promise<GovernedUpgradeReport> {
   const deadline = AbortSignal.timeout(PLAN_DEADLINE_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   let unavailable = "request-invalid";
@@ -59,8 +61,9 @@ export async function runGovernedUpgrade(input: unknown, options: { signal?: Abo
     }
     signal.throwIfAborted();
     const { repositoryId, baseCommit, cohortComment, targetDigest, plan, independentReview } = observation;
-    return { ...reportScope, status: "planned", repositoryId, baseCommit, cohortComment, targetDigest, plan,
+    const base = { ...reportScope, status: "planned" as const, repositoryId, baseCommit, cohortComment, targetDigest, plan,
       independentReview, publicationBlockers };
+    return options.policyEvidence ? { ...base, policyEvidence: buildBoundComparisonView(observation) } : base;
   } catch (error) {
     // Observation failure codes are fixed producer diagnostics. Other errors may carry paths or raw input.
     return blocked(signal.aborted ? "aborted-or-deadline" : error instanceof ObservationFailure ? error.code : unavailable);
@@ -80,20 +83,30 @@ async function useRequestFile<T>(requestPath: string, run: (input: unknown) => P
 function formatGovernedUpgrade(report: GovernedUpgradeReport): string {
   if (report.status === "blocked") return `Fleet upgrade blocked (${report.reason}). Publication is unavailable.`;
   const { plan, repositoryId, baseCommit, cohortComment, targetDigest, publicationBlockers } = report;
-  return [
+  const lines = [
     `Fleet upgrade dry run for ${plan.repo} (repository ${repositoryId}).`,
     `${plan.repoClass} · ${plan.currentPolicy} → ${plan.targetPolicy} · ${plan.risk} · ${plan.role} · ${plan.status}`,
     plan.reason,
     `Base ${baseCommit}, cohort comment ${cohortComment}, target policy digest ${targetDigest}.`,
     "Independent review is pending. Publication is unavailable.",
     ...publicationBlockers.map((reason) => `- ${reason}`)
-  ].join("\n");
+  ];
+  if (report.policyEvidence) {
+    const ev = report.policyEvidence;
+    lines.push(
+      `Policy evidence — ${ev.disclaimer}`,
+      `Source ${ev.source.version} (${ev.source.commit}, SHA-256 ${ev.source.sha256}).`,
+      `Target ${ev.target.version} (${ev.target.commit}, SHA-256 ${ev.target.sha256}).`,
+      `Publisher compare: ${ev.publisherCompareUrl}`
+    );
+  }
+  return lines.join("\n");
 }
 
 export async function runGovernedUpgradeCommand(
-  requestPath: string, options: { json?: boolean; publish?: boolean }
+  requestPath: string, options: { json?: boolean; publish?: boolean; policyEvidence?: boolean }
 ): Promise<{ output: string; exitCode: number }> {
-  const report = options.publish ? blocked("publication-unavailable") : await useRequestFile(requestPath, runGovernedUpgrade);
+  const report = options.publish ? blocked("publication-unavailable") : await useRequestFile(requestPath, (input) => runGovernedUpgrade(input, options.policyEvidence ? { policyEvidence: true } : {}));
   return {
     output: options.json ? JSON.stringify(report, null, 2) : formatGovernedUpgrade(report),
     exitCode: report.status === "planned" ? 0 : 1

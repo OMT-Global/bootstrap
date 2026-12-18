@@ -31,7 +31,10 @@ bootstrap upgrade-public-repository --request ./upgrade-request.json --json
 
 On an enrolled Linux installation, the owner can use the packaged
 `bootstrap-fleet-read` command in the protected service context. It accepts the
-same `upgrade-public-repository` and `observe-fleet-pilot-ci` arguments shown here.
+same base `upgrade-public-repository` and `observe-fleet-pilot-ci` arguments shown
+here (`--request`, `--json`, and the pilot `--merged-commit`), but NOT the ordinary
+`bootstrap` dry-run's `--policy-evidence` flag: the protected reader rejects that
+flag as invalid usage (status 2) before any installation access.
 The installation verifies a pinned controller image and a signed, time-limited
 read enrollment. A separate broker holds the read App signer. The controller
 receives a local connection for this invocation. The service releases the report
@@ -103,6 +106,29 @@ PRS-FLEET-GOVERNANCE-001
 ### Publication recovery
 
 The forthcoming executor depends on the exact signed candidate, verified native capture and provenance, and the narrowly scoped App. After an uncertain branch write, PR creation, or credential cleanup, retain the attempt and reconcile the exact ref and PR with a maintainer. The unresolved repository record blocks a fresh attempt for that numeric repository, including a regenerated candidate or different branch.
+
+### Policy evidence comparison (`--policy-evidence`)
+
+The opt-in `--policy-evidence` flag adds a read-only source/target policy evidence view to the
+`upgrade-public-repository` dry run (human and `--json`). It shows, separately for source and target,
+the exact observed Flow publisher commit, the canonical SHA-256 digest and the RESOLVED policy content
+version (never inferred from tag refs), plus a publisher compare link
+`https://github.com/OMT-Global/flow/compare/<source>..<target>` built only from verified observations and
+immutable 40-hex commit SHAs (a two-dot range, so divergent histories cannot hide a changed file).
+
+Scope and limits: this is an ordinary `bootstrap` dry-run feature ONLY; the packaged protected
+`bootstrap-fleet-read` reader does not accept `--policy-evidence` and rejects it as invalid usage
+(status 2) before any installation access. It is a REPOSITORY COMPARISON, not proof of tests and not a
+policy-only diff. It confers no authority, performs no new reads, mutates nothing and publishes nothing;
+`--publish` remains unavailable. The default output (flag absent) is byte-identical to the prior dry
+run. Identity, target digest, missing/blank resolved versions and non-40-hex commits fail closed to a
+blocked report with no evidence disclosure. Version compatibility remains upstream in
+`resolveFlowPolicy`; this view adds no version policy.
+
+```sh
+bootstrap upgrade-public-repository --request ./upgrade-request.json --policy-evidence
+bootstrap upgrade-public-repository --request ./upgrade-request.json --policy-evidence --json
+```
 
 ## Reconciliation recovery
 

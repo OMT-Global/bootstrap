@@ -101,6 +101,7 @@ import { capturePublicGenerator } from "../src/upgrade-generator.js";
 import { preparePublicUpgrade } from "../src/upgrade-history.js";
 import { describePreparedUpgrade, discardPreparedUpgrade, type PreparedUpgrade } from "../src/upgrade-preparation.js";
 import { runGovernedUpgrade, runGovernedUpgradeCommand } from "../src/upgrade-runtime.js";
+import { buildBoundComparisonView } from "../src/upgrade-bound-view.js";
 import { captureRuntimePolicy, runtimeDigest, type RuntimePolicy } from "../src/upgrade-runtime-policy.js";
 import { observeManagedCi } from "../src/upgrade-pilot-ci.js";
 const originalPolicy = { ...JSON.parse(readFileSync(new URL("../policy/flow-public-standard.json", import.meta.url), "utf8")), version: "1.0.0" };
@@ -575,5 +576,59 @@ describe("operation-wide public observation budget", () => {
     fixtures.runtimeBytes = receivedBytes;
     await expect(observe()).rejects.toThrow("governance-budget");
     expect(fixtures.discoveryReads).toBe(0);
+  });
+});
+
+
+describe("policy-evidence repository comparison (actual governance, opt-in --policy-evidence)", () => {
+  it("projects exact source/target commit, digest and resolved version from the owned pilot observation", async () => {
+    const observation = await observe();
+    const owned = source(1);
+    const view = buildBoundComparisonView(observation);
+    expect(view.kind).toBe("repository-comparison");
+    expect(view.disclaimer).toContain("not proof of tests");
+    expect(view.repository).toBe("OMT-Global/a");
+    expect(view.repositoryId).toBe(1);
+    expect(view.source).toEqual({ commit: owned.sourceBinding.commit, sha256: owned.sourceBinding.canonicalSha256, version: owned.source.policy.version });
+    expect(view.target).toEqual({ commit: owned.targetBinding.commit, sha256: owned.targetBinding.canonicalSha256, version: owned.target.policy.version });
+    expect(view.publisherCompareUrl).toBe(`https://github.com/OMT-Global/flow/compare/${owned.sourceBinding.commit}..${owned.targetBinding.commit}`);
+    expect(view.publisherCompareUrl).not.toContain("...");
+    expect(JSON.stringify(view)).not.toContain("/fixture/");
+  });
+
+  it("opt-in JSON projects source/target and performs no extra fetches versus the default dry run", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockClear();
+    const defaultReport = await runGovernedUpgrade(request());
+    const defaultFetches = fetchMock.mock.calls.length;
+    expect(defaultReport.status).toBe("planned");
+    expect("policyEvidence" in defaultReport).toBe(false);
+    expect(defaultFetches).toBeGreaterThan(0);
+    fetchMock.mockClear();
+    const optReport = await runGovernedUpgrade(request(), { policyEvidence: true });
+    const optFetches = fetchMock.mock.calls.length;
+    expect(optReport.status).toBe("planned");
+    expect(optFetches).toBe(defaultFetches);
+    const owned = source(1);
+    const ev = (optReport as { policyEvidence?: any }).policyEvidence;
+    expect(ev.kind).toBe("repository-comparison");
+    expect(ev.source).toEqual({ commit: owned.sourceBinding.commit, sha256: owned.sourceBinding.canonicalSha256, version: owned.source.policy.version });
+    expect(ev.target).toEqual({ commit: owned.targetBinding.commit, sha256: owned.targetBinding.canonicalSha256, version: owned.target.policy.version });
+    expect(ev.publisherCompareUrl).toBe(`https://github.com/OMT-Global/flow/compare/${owned.sourceBinding.commit}..${owned.targetBinding.commit}`);
+    expect(JSON.stringify(optReport)).not.toContain("/fixture/");
+  });
+
+  it("discloses no policy evidence on a blocked (publish) report even with opt-in", async () => {
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-cmpsign-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, JSON.stringify(request()));
+      const result = await runGovernedUpgradeCommand(filename, { publish: true, policyEvidence: true, json: true });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("publication-unavailable");
+      expect(result.output).not.toContain("policyEvidence");
+      expect(result.output).not.toContain("publisherCompareUrl");
+      expect(result.output).not.toContain("compare");
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });

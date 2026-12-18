@@ -215,4 +215,58 @@ process.stdout.write(JSON.stringify(planFleetPolicyUpgrades(entries).map(({repo,
     }
     expect(plan.find((entry) => entry.repo === "acme/cli-b")).toMatchObject({ role: "batch", status: "eligible" });
   });
+  it.each([
+    ["1.0.1", "1.0.1"], ["bad", "1.0.1"], ["1.0.2", "1.0.1"]
+  ])("retains failed representative remediation alongside invalid versions %s → %s", (currentPolicy, targetPolicy) => {
+    const invalid = { currentPolicy, targetPolicy };
+    const valid = { currentPolicy: "1.0.0", targetPolicy: "1.0.1" };
+    const candidates = [
+      { repo: "example/a", repoClass: "tool", ...invalid, pilotOutcome: "failed" as const },
+      { repo: "example/b", repoClass: "tool", ...invalid },
+      { repo: "example/c", repoClass: "tool", ...valid },
+      { repo: "example/adjacent-a", repoClass: "tool-adjacent", ...valid, pilotOutcome: "passed" as const },
+      { repo: "example/adjacent-b", repoClass: "tool-adjacent", ...valid },
+      { repo: "example/invalid-only", repoClass: "unrelated", ...invalid }
+    ];
+    const versionReason = "Policy versions must be increasing exact SemVer values.";
+    const failedReason = "The tool pilot failed; stop this batch until remediation is recorded.";
+    const expected = [
+      { ...candidates[0], risk: "invalid", role: "pilot", status: "blocked", reason: `${versionReason} ${failedReason}` },
+      { ...candidates[1], risk: "invalid", role: "batch", status: "blocked", reason: `${versionReason} ${failedReason}` },
+      { ...candidates[2], risk: "patch", role: "batch", status: "blocked", reason: failedReason },
+      { ...candidates[3], risk: "patch", role: "pilot", status: "eligible", reason: "Patch upgrade is eligible after the representative class pilot passed." },
+      { ...candidates[4], risk: "patch", role: "batch", status: "eligible", reason: "Patch upgrade is eligible after the representative class pilot passed." },
+      { ...candidates[5], risk: "invalid", role: "pilot", status: "blocked", reason: versionReason }
+    ];
+    expect(planFleetPolicyUpgrades(candidates)).toEqual(expected);
+    expect(planFleetPolicyUpgrades([...candidates].reverse())).toEqual(expected);
+  });
+
+  it("keeps nonrepresentative failures from changing invalid-only reasons or valid batches", () => {
+    const valid = { repoClass: "tool", currentPolicy: "1.0.0", targetPolicy: "1.0.1" };
+    const candidates = [
+      { repo: "example/a", ...valid, pilotOutcome: "passed" as const },
+      { repo: "example/b", ...valid, currentPolicy: "1.0.1", pilotOutcome: "failed" as const },
+      { repo: "example/c", ...valid }
+    ];
+    expect(planFleetPolicyUpgrades(candidates)).toEqual([
+      { ...candidates[0], risk: "patch", role: "pilot", status: "eligible", reason: "Patch upgrade is eligible after the representative class pilot passed." },
+      { ...candidates[1], risk: "invalid", role: "batch", status: "blocked", reason: "Policy versions must be increasing exact SemVer values." },
+      { ...candidates[2], risk: "patch", role: "batch", status: "eligible", reason: "Patch upgrade is eligible after the representative class pilot passed." }
+    ]);
+  });
+
+  it("keeps duplicate ambiguity ahead of failed representative and invalid-version diagnostics", () => {
+    const invalid = { repoClass: "tool", currentPolicy: "1.0.1", targetPolicy: "1.0.1" };
+    const candidates = [
+      { repo: "example/a", ...invalid, pilotOutcome: "failed" as const },
+      { repo: "example/a", ...invalid },
+      { repo: "example/b", ...invalid }
+    ];
+    expect(planFleetPolicyUpgrades(candidates)).toEqual(candidates.map((candidate, index) => ({
+      ...candidate, risk: "invalid", role: index === 0 ? "pilot" : "batch", status: "blocked",
+      reason: "The tool class has a duplicate repository; correct the inventory before planning."
+    })));
+  });
+
 });

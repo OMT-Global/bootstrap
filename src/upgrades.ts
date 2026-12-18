@@ -60,8 +60,10 @@ export function planFleetPolicyUpgrades(candidates: FleetUpgradeCandidate[]): Fl
       });
 
       if (ambiguousClasses.has(candidate.repoClass)) return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} class has a duplicate repository; correct the inventory before planning.` };
-      if (risk === "invalid") return { ...candidate, risk, role, status: "blocked", reason: "Policy versions must be increasing exact SemVer values." };
-      if (knownPilot?.outcome === "failed" || (role === "pilot" && candidate.pilotOutcome === "failed")) return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} pilot failed; stop this batch until remediation is recorded.` };
+      const failedPilotReason = knownPilot?.outcome === "failed" || (role === "pilot" && candidate.pilotOutcome === "failed")
+        ? `The ${candidate.repoClass} pilot failed; stop this batch until remediation is recorded.` : undefined;
+      if (risk === "invalid") return { ...candidate, risk, role, status: "blocked", reason: `Policy versions must be increasing exact SemVer values.${failedPilotReason ? ` ${failedPilotReason}` : ""}` };
+      if (failedPilotReason) return { ...candidate, risk, role, status: "blocked", reason: failedPilotReason };
       if (role === "batch" && knownPilot?.outcome !== "passed") return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} pilot has not passed; record a passing representative pilot before rolling this class forward.` };
       if (role === "batch" && knownPilot?.target !== target) return { ...candidate, risk, role, status: "blocked", reason: `The ${candidate.repoClass} pilot passed for a different target; prepare a separate class pilot for this target.` };
       const requirements: string[] = [];

@@ -119,6 +119,29 @@ process.stdout.write(JSON.stringify(planFleetPolicyUpgrades(entries).map(({repo,
     expect(entry).toMatchObject({ role: "pilot", risk, status: "review-required", reason });
   });
 
+  it("explains a failed non-representative outcome in both manual plan formats", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "bootstrap-fleet-outcome-"));
+    try {
+      const input = path.join(directory, "inventory.json");
+      const versions = { currentPolicy: "1.0.0", targetPolicy: "1.0.1" };
+      writeFileSync(input, JSON.stringify([
+        { ...versions, repo: "acme/z", repoClass: "service", pilotOutcome: "failed" },
+        { ...versions, repo: "acme/a", repoClass: "service", pilotOutcome: "passed" },
+        { ...versions, repo: "acme/c", repoClass: "cli", pilotOutcome: "passed" }
+      ]));
+      const args = ["--import", "tsx", "src/cli.ts", "upgrade-plan", "--input", input];
+      const rows: ReturnType<typeof planFleetPolicyUpgrades> = JSON.parse(execFileSync(process.execPath, [...args, "--json"], { encoding: "utf8" }));
+      const text = execFileSync(process.execPath, args, { encoding: "utf8" });
+      const row = rows.find(entry => entry.repo === "acme/z")!;
+      expect(row).toMatchObject({ role: "batch", status: "eligible", pilotOutcome: "failed" });
+      expect(row.reason).toContain("non-representative failed outcome");
+      expect(text).toContain(row.reason);
+      expect(rows.filter(entry => entry.repo !== row.repo).every(entry => !entry.reason.includes("non-representative"))).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("requires a first-class pilot and stops later candidates after a failed pilot", () => {
     const plan = planFleetPolicyUpgrades([
       { repo: "acme/service-a", repoClass: "service", currentPolicy: "1.0.0", targetPolicy: "1.0.1", pilotOutcome: "failed" },

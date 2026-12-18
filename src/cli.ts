@@ -279,6 +279,11 @@ async function main(): Promise<void> {
     .action(async (options) => {
       const raw = await import("node:fs/promises").then(({ readFile }) => readFile(path.resolve(options.input), "utf8"));
       const plan = planFleetPolicyUpgrades(parseFleetUpgradeInventory(JSON.parse(raw)));
+      for (const entry of plan) {
+        if (entry.role === "batch" && entry.pilotOutcome === "failed") {
+          entry.reason += " Warning: this non-representative failed outcome does not determine class eligibility. Reconcile it before rollout.";
+        }
+      }
       if (options.json) {
         process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
         return;

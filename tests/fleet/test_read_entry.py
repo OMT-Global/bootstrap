@@ -32,6 +32,18 @@ class EntryTests(unittest.TestCase):
                 self.assertIn(b"Invalid protected read command", result.stderr)
                 self.assertNotIn(b"fixture", result.stderr)
 
+    def test_policy_evidence_is_not_a_protected_read_argument(self):
+        # --policy-evidence is an ordinary bootstrap dry-run flag only; the protected reader rejects
+        # it as invalid usage BEFORE any installation access (synthetic nonexistent path, no enrollment).
+        result = subprocess.run([str(BIN), "upgrade-public-repository", "--request",
+                                 "/nonexistent/fabricated-request", "--policy-evidence", "--json"],
+                                cwd="/", env={"NODE_OPTIONS": "--version", "PYTHONPATH": "/unused"},
+                                capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertIn(b"Invalid protected read command", result.stderr)
+        self.assertNotIn(b"Protected fleet read unavailable", result.stderr)
+        self.assertNotIn(b"fabricated-request", result.stderr)
+
     def test_default_installed_entry_without_enrollment(self):
         result = subprocess.run([str(BIN), "upgrade-public-repository", "--request", "fixture.json", "--json"],
                                 cwd="/", env={"NODE_OPTIONS": "--version", "PYTHONPATH": "/unused"},

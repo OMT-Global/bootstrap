@@ -87,6 +87,21 @@ describe("CLI help", () => {
     });
   });
 
+  it("exposes --policy-evidence on the ordinary dry run and still blocks publication with no evidence", async () => {
+    const command = [cli, "upgrade-public-repository"];
+    const help = await execFileAsync(tsx, [...command, "--help"]);
+    expect(help.stdout).toContain("--policy-evidence");
+    const attempt = await execFileAsync(tsx, [...command, "--request", "/nonexistent/fabricated-request", "--policy-evidence", "--publish", "--json"])
+      .catch((error: { code: number; stdout: string; stderr: string }) => error);
+    expect(attempt).toMatchObject({ code: 1, stderr: "" });
+    expect(JSON.parse(attempt.stdout)).toMatchObject({
+      status: "blocked", authority: "none", publication: "unavailable", reason: "publication-unavailable"
+    });
+    expect(attempt.stdout).not.toContain("policyEvidence");
+    expect(attempt.stdout).not.toContain("publisherCompareUrl");
+    expect(attempt.stdout).not.toContain("compare");
+  });
+
   it("registers the read-only pilot CI command and rejects an invalid SHA before reading the request", async () => {
     const command = [cli, "observe-fleet-pilot-ci"];
     const help = await execFileAsync(tsx, [...command, "--help"]);

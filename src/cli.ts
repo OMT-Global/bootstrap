@@ -253,6 +253,7 @@ async function main(): Promise<void> {
     .requiredOption("--request <path>", "Path to a fleet upgrade request JSON file")
     .option("--publish", "Request publication (unavailable)")
     .option("--policy-evidence", "Show source/target policy evidence as a repository comparison (dry run only)")
+    .option("--pr-preview", "Show incomplete DRAFT PR text only (no candidate or publication)")
     .option("--json", "Emit JSON")
     .action(async (options) => {
       const result = await runGovernedUpgradeCommand(options.request, options);

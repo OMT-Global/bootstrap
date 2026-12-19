@@ -161,3 +161,10 @@ tests or a policy-only diff. Major upgrades still require notification and an ac
 Candidate commit/diff, executed tests, provenance and independent review remain explicitly
 missing. No pilot pass, approval, authority or auto-merge is asserted; no PR is created.
 Blocked and `--publish` reports contain no preview. Existing gates and publication limits remain.
+
+Preview display bounds do not restrict valid canonical decimal policy versions: numeric
+components may be arbitrarily long, without coercion or relaxed syntax. Titles longer
+than 256 characters use a fixed incomplete-draft fallback. Body versions remain exact
+through 1024 characters per token; larger valid tokens are explicitly labeled
+`[version omitted: exceeds 1024 characters]`, never silently truncated. Digests and
+the exact publisher comparison remain present. Invalid tokens are rejected before display.

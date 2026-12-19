@@ -56,3 +56,45 @@ it("registers the ordinary CLI flag and never previews publication", () => {
   expect(publish.stdout).not.toMatch(/prPreview|nonexistent|DRAFT/);
   expect(publish.stderr).not.toContain("unknown option");
 });
+
+it.each(["source", "target"] as const)("accepts exact long canonical %s versions without unbounded titles", (side) => {
+  for (const digits of [100, 101, 120, 255]) {
+    const data = input();
+    const value = `1.0.${"9".repeat(digits)}`;
+    data.evidence[side].version = value;
+    const preview = buildPrPreview(data);
+    expect(preview.body).toContain(`${side === "source" ? "Source" : "Target"} policy: ${value};`);
+    expect(preview.title.length).toBeLessThanOrEqual(256);
+    if (digits === 255) expect(preview.title).toBe("DRAFT — INCOMPLETE policy upgrade (versions omitted; see body)");
+    expect(preview.body).toContain(data.evidence[side].sha256);
+    expect(preview.body).toContain(data.evidence.publisherCompareUrl);
+  }
+});
+
+it("retains complete body versions through 1024 characters and explicitly omits larger tokens", () => {
+  for (const length of [1024, 1025, 10000]) {
+    const data = input();
+    const value = `1.0.${"9".repeat(length - 4)}`;
+    data.evidence.source.version = value;
+    data.evidence.target.version = value;
+    const preview = buildPrPreview(data);
+    expect(preview.title).toBe("DRAFT — INCOMPLETE policy upgrade (versions omitted; see body)");
+    expect(preview.body.length).toBeLessThan(4096);
+    for (const label of ["Source", "Target"]) {
+      expect(preview.body).toContain(`${label} policy: ${length <= 1024 ? value : "[version omitted: exceeds 1024 characters]"};`);
+    }
+    if (length > 1024) expect(preview.body).not.toContain(value);
+    expect(preview.body).toContain(data.evidence.source.sha256);
+    expect(preview.body).toContain(data.evidence.target.sha256);
+    expect(preview.body).toContain(data.evidence.publisherCompareUrl);
+  }
+});
+
+it.each(["source", "target"] as const)("rejects noncanonical or malicious long %s versions before omission", (side) => {
+  const valid = `1.0.${"9".repeat(2000)}`;
+  for (const value of [`1.0.0${"9".repeat(2000)}`, `${valid}\n`, `${valid}\r\n`, `${valid}\u2028`,
+    ` ${valid}`, `${valid} `, `${valid}-rc.1`, `${valid}+build.1`, `${valid}[x](https://evil.example)`]) {
+    const data = input(); data.evidence[side].version = value;
+    expect(() => buildPrPreview(data)).toThrow("pr-preview-input-invalid");
+  }
+});

@@ -765,3 +765,77 @@ it("withholds PR preview when real governance lacks an exception decision", asyn
     expect(result.output).not.toMatch(/prPreview|HIDDEN|hidden-policy|hidden-rationale/);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+describe("request-file PR-preview representative lifecycle", () => {
+  async function inspectCommand(directory: string, id: number, expected: { reason: string } | { role: "pilot" | "batch"; pending?: boolean }) {
+    const filename = path.join(directory, `request-${id}.json`);
+    await writeFile(filename, JSON.stringify(request(id)));
+    for (const json of [true, false]) {
+      const result = await runGovernedUpgradeCommand(filename, { json, prPreview: true });
+      expect(result.output).not.toContain("PRIVATE-PREMERGE-DETAIL");
+      if ("reason" in expected) {
+        expect(result.exitCode).toBe(1);
+        if (json) expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, authority: "none", publication: "unavailable", status: "blocked", reason: expected.reason });
+        else expect(result.output).toBe(`Fleet upgrade blocked (${expected.reason}). Publication is unavailable.`);
+        expect(result.output).not.toMatch(/prPreview|DRAFT|INCOMPLETE|"plan"/);
+      } else {
+        expect(result.exitCode).toBe(0);
+        if (json) {
+          const report = JSON.parse(result.output);
+          expect(report).toMatchObject({ status: "planned", authority: "none", publication: "unavailable", independentReview: "pending", plan: { role: expected.role } });
+          expect(report.publicationBlockers).toContain("publication-app-unconfigured");
+          if (expected.pending) expect(report.plan.pilotOutcome).toBe("pending");
+          expect(report.prPreview.title).toMatch(/DRAFT.*INCOMPLETE/);
+          expect(report.prPreview.body).toContain("no authority");
+          expect(report.prPreview.body).toContain("independent review");
+        } else {
+          expect(result.output).toContain(`· ${expected.role} ·`);
+          expect(result.output).toContain("DRAFT — INCOMPLETE");
+          expect(result.output).toContain("no authority");
+          expect(result.output).toContain("Publication is unavailable.");
+        }
+      }
+    }
+  }
+
+  it("keeps pending and authenticated failed classes blocked until exact representative remediation", async () => {
+    fixtures.nativeDecisions = true;
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-pilot-cli-"));
+    try {
+      await inspectCommand(directory, 2, { reason: "representative-pilot-pending" });
+      fixtures.pr.merged = false;
+      fixtures.records.push(recordDecision(101, { schemaVersion: 1, kind: "pilot-outcome", cohort: 100, repositoryId: 1,
+        targetDigest: target.digest, outcome: "failed", candidateCommit: fixtures.pr.head.sha, pullNumber: 77, failure: "PRIVATE-PREMERGE-DETAIL" }));
+      for (const id of [1, 2]) await inspectCommand(directory, id, { reason: "pilot-failed-remediation-required" });
+      fixtures.records.push(recordDecision(102, { schemaVersion: 1, kind: "remediation", cohort: 100, repositoryId: 1,
+        targetDigest: target.digest, failedComment: 101, resolution: "Investigated the exact failure; retry only the representative." }));
+      await inspectCommand(directory, 1, { role: "pilot", pending: true });
+      await inspectCommand(directory, 2, { reason: "representative-pilot-pending" });
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it("releases a batch preview only after exact merged PASS and matching current CI, never publication", async () => {
+    fixtures.nativeDecisions = true;
+    // Extend only the fixture's publication-config boundary, not governance or the command.
+    const runtime = await import("../src/upgrade-runtime-policy.js");
+    const original = runtime.missingRuntimeConfiguration;
+    const config = vi.spyOn(runtime, "missingRuntimeConfiguration").mockImplementation((value, selected) => {
+      if (selected.repositoryId !== 2) return original(value, selected);
+      expect(fixtures.runtimeCaptures.has(value)).toBe(true);
+      expect(selected.repository).toBe("OMT-Global/b");
+      return ["publication-app-unconfigured"];
+    });
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-batch-cli-"));
+    try {
+      passedPilot();
+      await inspectCommand(directory, 2, { role: "batch" });
+      expect(observeManagedCi).toHaveBeenCalledWith(fixtures.policies.get(1), expect.anything());
+      for (const json of [true, false]) {
+        const result = await runGovernedUpgradeCommand(path.join(directory, "request-2.json"), { json, prPreview: true, publish: true });
+        expect(result.exitCode).toBe(1);
+        expect(result.output).toContain("publication-unavailable");
+        expect(result.output).not.toMatch(/prPreview|DRAFT|"plan"/);
+      }
+    } finally { config.mockRestore(); await rm(directory, { recursive: true, force: true }); }
+  });
+});

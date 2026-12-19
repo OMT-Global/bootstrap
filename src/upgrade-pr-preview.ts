@@ -9,6 +9,7 @@ interface PreviewInput {
   risk: FleetUpgradePlanEntry["risk"];
   role: FleetUpgradePlanEntry["role"];
   declaredExceptionCount: number | undefined;
+  cohortDecision?: { repository: string; issue: number; comment: number };
 }
 const commit = /^[a-f0-9]{40}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -35,19 +36,42 @@ export function buildPrPreview(input: PreviewInput): PrPreview {
   const title = titlePrefix.length + source.version.length + 4 + target.version.length <= 256
     ? `${titlePrefix}${source.version} to ${target.version}`
     : "DRAFT — INCOMPLETE policy upgrade (versions omitted; see body)";
+  let cohortRecord = "Cohort record: unavailable.";
+  const decision = input.cohortDecision;
+  if (decision !== undefined) {
+    const slug = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/;
+    if (!decision || !matches(decision.repository, slug) ||
+        [".", ".."].includes(decision.repository.split("/")[1]!) ||
+        !Number.isSafeInteger(decision.issue) || decision.issue <= 0 ||
+        !Number.isSafeInteger(decision.comment) || decision.comment <= 0) {
+      throw new ObservationFailure("pr-preview-input-invalid");
+    }
+    cohortRecord = `Cohort record (context only): <https://github.com/${decision.repository}/issues/${decision.issue}#issuecomment-${decision.comment}>`;
+  }
   const lines = [
-    "## DRAFT — INCOMPLETE policy upgrade preview",
+    "DRAFT — INCOMPLETE template outline, not a filled PR.",
+    "## Summary",
     `Source policy: ${bodyVersion(source.version)}; publisher commit ${source.commit}; SHA-256 ${source.sha256}.`,
     `Target policy: ${bodyVersion(target.version)}; publisher commit ${target.commit}; SHA-256 ${target.sha256}.`,
-    `Publisher comparison: ${compare}`,
-    `Repository base commit: ${baseCommit}.`,
     `Risk: ${risk}. Cohort role: ${role}. No pilot pass is asserted by this preview.`,
-    `Declared exceptions: ${count === undefined ? "unavailable" : count} (declarations only; not approval).`,
-    "Separate exception review is required for any applicable exception; this preview supplies no human decision.",
+    "## Governing Issue",
+    cohortRecord,
+    "Governing issue sufficiency is unverified.",
+    "## Validation",
+    `Publisher comparison: ${compare}`,
     "Repository comparison only — not proof of tests and not a policy-only diff.",
     "Missing evidence: candidate commit and diff; executed tests; candidate provenance; independent review.",
-    "This preview confers no authority. No PR is created or published; no approval or auto-merge is granted."
+    "## Bootstrap Governance",
+    `Repository base commit: ${baseCommit}.`,
+    `Declared exceptions: ${count === undefined ? "unavailable" : count} (declarations only; not approval).`,
+    "Separate exception review is required for any applicable exception; this preview supplies no human decision.",
+    "Missing: material classification, decision evidence, and review.",
+    ...(risk === "major" ? ["Major upgrades require notification and an accepted ADR; this preview does not establish either requirement as satisfied."] : []),
+    "## Merge Automation",
+    "This preview confers no authority. No PR is created or published; no approval or auto-merge is granted.",
+    "Merge readiness is not established.",
+    "## Notes",
+    "Incomplete outline only; not a prepared candidate."
   ];
-  if (risk === "major") lines.push("Major upgrades require notification and an accepted ADR; this preview does not establish either requirement as satisfied.");
   return { title, body: lines.join("\n") };
 }

@@ -70,10 +70,12 @@ export async function runGovernedUpgrade(input: unknown, options: { signal?: Abo
     const policyEvidence = buildBoundComparisonView(observation);
     const exceptions = readOwnedPolicyObservation(readOwnedGovernance(observation).policy).manifest?.exceptions;
     const count = Array.isArray(exceptions) ? exceptions.length : undefined;
+    const governance = options.prPreview ? readRuntimePolicy(policy).projection.governance : undefined;
     return { ...base,
       ...(options.policyEvidence ? { policyEvidence, ...(count !== undefined ? { declaredExceptionCount: count } : {}) } : {}),
       ...(options.prPreview ? { prPreview: buildPrPreview({ evidence: policyEvidence, baseCommit,
-        risk: plan.risk, role: plan.role, declaredExceptionCount: count }) } : {}) };
+        risk: plan.risk, role: plan.role, declaredExceptionCount: count,
+        ...(governance ? { cohortDecision: { repository: governance.repository, issue: governance.issue, comment: cohortComment } } : {}) }) } : {}) };
   } catch (error) {
     // Observation failure codes are fixed producer diagnostics. Other errors may carry paths or raw input.
     return blocked(signal.aborted ? "aborted-or-deadline" : error instanceof ObservationFailure ? error.code : unavailable);

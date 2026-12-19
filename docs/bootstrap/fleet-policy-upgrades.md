@@ -168,3 +168,13 @@ than 256 characters use a fixed incomplete-draft fallback. Body versions remain 
 through 1024 characters per token; larger valid tokens are explicitly labeled
 `[version omitted: exceeds 1024 characters]`, never silently truncated. Digests and
 the exact publisher comparison remain present. Invalid tokens are rejected before display.
+
+The incomplete preview mirrors the generated PR template's section order: Summary,
+Governing Issue, Validation, Bootstrap Governance, Merge Automation, Notes. It is an
+outline, not a filled template or evidence of governing-issue sufficiency, material
+classification, decisions, testing, provenance, independent approval or merge readiness.
+For successful ordinary previews, the public cohort record autolink is derived only
+from the owned runtime governance repository/issue and selected validated cohort comment.
+No request URL or prose is used, and no new reads occur. The pure formatter permits an
+absent record (explicitly unavailable), but rejects a supplied unsafe slug or nonpositive,
+non-safe-integer issue/comment ID. No completion or closure assertion is made.

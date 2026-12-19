@@ -117,3 +117,61 @@ it("rejects inherited/accessor required fields without executing accessors or ex
   expect(compareUpgradePrReadback(expected(), Object.create(response()), response())).toBeUndefined();
   expect(compareUpgradePrReadback(null as any, response(), response())).toBeUndefined();
 });
+
+import { inspectUpgradePrCreation } from "../src/upgrade-pr-readback.js";
+
+it.each(["lost", "conflict", "stale", "malformed", "changed-input"] as const)("retains immutable creation evidence after %s readback failure", (kind) => {
+  const e = { ...expected() }, created = response(e);
+  const before = JSON.stringify([e, created]);
+  const evidence = inspectUpgradePrCreation(e, created);
+  expect(evidence).toEqual({ number: 17, url: "https://github.com/acme/example/pull/17" });
+  expect(Object.isFrozen(evidence)).toBe(true);
+  expect(Object.keys(evidence!)).toEqual(["number", "url"]);
+  expect(JSON.stringify([e, created])).toBe(before);
+  let readback: any = response(e);
+  if (kind === "lost") readback = undefined;
+  if (kind === "conflict") { readback.id = 701; readback.number = 18; readback.html_url = "https://github.com/acme/example/pull/18"; }
+  if (kind === "stale") readback.head.sha = "c".repeat(40);
+  if (kind === "malformed") delete readback.merged_at;
+  if (kind === "changed-input") { e.repository = "acme/later"; created.number = 19; created.html_url = "https://github.com/acme/example/pull/19"; }
+  expect(compareUpgradePrReadback(e, created, readback)).toBeUndefined();
+  expect(evidence).toEqual({ number: 17, url: "https://github.com/acme/example/pull/17" });
+  expect(JSON.stringify(evidence)).not.toContain("PRIVATE");
+});
+
+it("rejects invalid creation records and mismatched intent without retaining raw claims", () => {
+  const paths = [["id"], ["number"], ["html_url"], ["state"], ["merged"], ["closed_at"], ["merged_at"],
+    ["head", "ref"], ["head", "sha"], ["base", "ref"], ["base", "sha"]];
+  for (const end of ["head", "base"]) for (const key of ["id", "full_name", "visibility", "private", "fork", "default_branch"]) paths.push([end, "repo", key]);
+  for (const keys of paths) {
+    const created: any = response(); const target = at(created, keys.slice(0, -1)); delete target[keys.at(-1)!];
+    const snapshot = JSON.stringify(created);
+    expect(inspectUpgradePrCreation(expected(), created), keys.join(".")).toBeUndefined();
+    expect(JSON.stringify(created)).toBe(snapshot);
+  }
+  for (const mutate of [
+    (v: any) => { v.id = 0; }, (v: any) => { v.id = "700"; }, (v: any) => { v.number = 1.5; },
+    (v: any) => { v.html_url += "?claim=PRIVATE"; }, (v: any) => { v.state = "closed"; }, (v: any) => { v.merged = true; },
+    (v: any) => { v.closed_at = "now"; }, (v: any) => { v.merged_at = "now"; },
+    (v: any) => { v.head.sha = "c".repeat(40); }, (v: any) => { v.base.sha = "c".repeat(40); },
+    (v: any) => { v.head.repo.fork = true; }, (v: any) => { v.base.repo.private = true; }
+  ]) { const created = response(); mutate(created); expect(inspectUpgradePrCreation(expected(), created)).toBeUndefined(); }
+  for (const value of [undefined, null, [], "PRIVATE", 1]) expect(inspectUpgradePrCreation(expected(), value)).toBeUndefined();
+  for (const e of [{ ...expected(), repositoryId: 456 }, { ...expected(), branch: "other" },
+    { ...expected(), defaultBranch: "develop" }, { ...expected(), baseCommit: "A".repeat(40) }]) {
+    expect(inspectUpgradePrCreation(e, response())).toBeUndefined();
+  }
+});
+
+it("does not execute creation or expected-input accessors and still requires PR-id agreement", () => {
+  let executed = false; const created = response();
+  Object.defineProperty(created, "id", { get() { executed = true; throw new Error("PRIVATE"); } });
+  expect(inspectUpgradePrCreation(expected(), created)).toBeUndefined();
+  const e = expected(); Object.defineProperty(e, "repository", { get() { executed = true; throw new Error("PRIVATE"); } });
+  expect(inspectUpgradePrCreation(e, response())).toBeUndefined();
+  expect(executed).toBe(false);
+  const valid = response(), different = response(); different.id = 701;
+  expect(inspectUpgradePrCreation(expected(), valid)).toBeDefined();
+  expect(inspectUpgradePrCreation(expected(), different)).toBeDefined();
+  expect(compareUpgradePrReadback(expected(), valid, different)).toBeUndefined();
+});

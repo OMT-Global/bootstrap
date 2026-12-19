@@ -98,3 +98,42 @@ it.each(["source", "target"] as const)("rejects noncanonical or malicious long %
     expect(() => buildPrPreview(data)).toThrow("pr-preview-input-invalid");
   }
 });
+
+it("outlines the six template sections without asserting a completed template", () => {
+  const preview = buildPrPreview(input());
+  expect(preview.body.match(/^## .+$/gm)).toEqual([
+    "## Summary", "## Governing Issue", "## Validation", "## Bootstrap Governance", "## Merge Automation", "## Notes"
+  ]);
+  expect(preview.body).toContain("Cohort record: unavailable.");
+  expect(preview.body).toContain("Governing issue sufficiency is unverified.");
+  expect(preview.body).toContain("material classification");
+  expect(preview.body).toContain("decision evidence");
+  expect(preview.body).not.toMatch(/\[[xX]\]|\b(?:closes|fixes|resolves)\b/i);
+});
+
+it("binds a safe supplied cohort record and stays bounded at maximum display sizes", () => {
+  const data = input();
+  data.evidence.source.version = `1.0.${"9".repeat(1020)}`;
+  data.evidence.target.version = `2.0.${"9".repeat(1020)}`;
+  data.declaredExceptionCount = Number.MAX_SAFE_INTEGER;
+  const cohortDecision = { repository: `${"a".repeat(39)}/${"r".repeat(100)}`, issue: Number.MAX_SAFE_INTEGER, comment: Number.MAX_SAFE_INTEGER };
+  const preview = buildPrPreview({ ...data, cohortDecision });
+  expect(preview.body).toContain(`<https://github.com/${cohortDecision.repository}/issues/${cohortDecision.issue}#issuecomment-${cohortDecision.comment}>`);
+  expect(preview.title.length).toBeLessThanOrEqual(256);
+  expect(preview.body.length).toBeLessThan(4096);
+  expect(preview.body).toContain(data.evidence.source.version);
+  expect(preview.body).toContain(data.evidence.target.version);
+  expect(preview.body).toContain("notification and an accepted ADR");
+});
+
+it.each(["a/.", "a/..", "../b", "a/b\n", "a//b", "a/b%0a", "a/b c", "a/b#x", "a/b>\n## Injected", `${"a".repeat(40)}/b`, `a/${"b".repeat(101)}`])(
+  "rejects unsafe cohort repository %j", (repository) => {
+    expect(() => buildPrPreview({ ...input(), cohortDecision: { repository, issue: 62, comment: 100 } })).toThrow("pr-preview-input-invalid");
+  }
+);
+it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "62", null])("rejects unsafe cohort ID %j", (id) => {
+  for (const field of ["issue", "comment"]) {
+    const cohortDecision = { repository: "OMT-Global/bootstrap", issue: 62, comment: 100, [field]: id };
+    expect(() => buildPrPreview({ ...input(), cohortDecision } as any)).toThrow("pr-preview-input-invalid");
+  }
+});

@@ -839,3 +839,37 @@ describe("request-file PR-preview representative lifecycle", () => {
     } finally { config.mockRestore(); await rm(directory, { recursive: true, force: true }); }
   });
 });
+
+it("links the selected current public cohort in template preview without a request selector or new fetches", async () => {
+  fixtures.nativeDecisions = true;
+  fixtures.records[0] = recordDecision(321, fixtures.records[0].value);
+  const selectedRequest = request(); delete selectedRequest.cohortComment;
+  const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-template-"));
+  const filename = path.join(directory, "request.json");
+  try {
+    await writeFile(filename, JSON.stringify(selectedRequest));
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockClear();
+    const prior = await runGovernedUpgradeCommand(filename, { json: true, policyEvidence: true });
+    expect(prior.exitCode).toBe(0);
+    const reads = fetchMock.mock.calls.length;
+    fetchMock.mockClear();
+    const result = await runGovernedUpgradeCommand(filename, { json: true, policyEvidence: true, prPreview: true });
+    expect(result.exitCode).toBe(0);
+    expect(fetchMock.mock.calls.length).toBe(reads);
+    const { prPreview, ...unchanged } = JSON.parse(result.output);
+    expect(unchanged.cohortComment).toBe(321);
+    expect(JSON.stringify(unchanged, null, 2)).toBe(prior.output);
+    expect(prPreview.body).toContain("<https://github.com/OMT-Global/bootstrap/issues/62#issuecomment-321>");
+    expect(prPreview.body).not.toContain("#issuecomment-100");
+    expect(prPreview.body.match(/^## .+$/gm)).toEqual([
+      "## Summary", "## Governing Issue", "## Validation", "## Bootstrap Governance", "## Merge Automation", "## Notes"
+    ]);
+    expect(prPreview.body).not.toMatch(/\[[xX]\]|\b(?:closes|fixes|resolves)\b|\/fixture\//i);
+    fetchMock.mockClear();
+    const human = await runGovernedUpgradeCommand(filename, { prPreview: true });
+    expect(human.exitCode).toBe(0);
+    expect(fetchMock.mock.calls.length).toBe(reads);
+    expect(human.output).toContain(prPreview.body);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

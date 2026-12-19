@@ -593,3 +593,132 @@ describe("validated creation evidence retained for reconciliation only", () => {
     expect(await blocked(root, 123)).toBe(true);
   });
 });
+
+
+import { recordPublicationPullRequestReadback } from "../src/upgrade-publication-state.js";
+
+async function pairRecord(root: string, phase: "published" | "reconcile-required") {
+  const record = JSON.parse(await readFile(path.join(barrier(root), `010-${phase}.json`), "utf8"));
+  expect(Object.keys(record).sort()).toEqual(["schemaVersion", "operationId", "owner", "sequence", "previousSha256", "phase",
+    "lastAttempt", ...(record.pullRequest ? ["pullRequest"] : []), ...(phase === "reconcile-required" ? ["reason"] : [])].sort());
+  if (record.pullRequest) expect(record.pullRequest).toEqual(creationEvidence);
+  expect(record).toMatchObject({ schemaVersion: 2, sequence: 10, phase, lastAttempt: "pull-request" });
+  return record;
+}
+
+describe("owned PR observation pair decision", () => {
+  it("journals an exact non-main pair as published bookkeeping only, synchronously snapshotting inputs", async () => {
+    const { root, handle, context } = await reconciliationAttempt();
+    const created = reconciliationCreation(), readback = reconciliationCreation();
+    readback.draft = false; readback.body = "OTHER RAW RESPONSE";
+    context.baseRef = "refs/heads/main";
+    const pending = recordPublicationPullRequestReadback(handle, created, readback);
+    created.number = 999; created.html_url = "https://untrusted.test/raw";
+    readback.id = 888; readback.head.sha = "c".repeat(40);
+    const result = await pending;
+    expect(result).toMatchObject({ phase: "published", lastAttempt: "pull-request", authority: "none", barrier: "retained",
+      pullRequest: creationEvidence });
+    expect(Object.isFrozen(result)).toBe(true); expect(Object.isFrozen(result.pullRequest)).toBe(true);
+    await pairRecord(root, "published");
+    expect(await readdir(barrier(root))).not.toContain("010-reconcile-required.json");
+    const bytes = await readFile(path.join(barrier(root), "010-published.json"), "utf8");
+    for (const raw of ["RAW RESPONSE", "untrusted.test", '"draft"', "release/stable", '"id"']) expect(bytes).not.toContain(raw);
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "published", pullRequest: creationEvidence,
+      authority: "none", barrier: "retained" });
+    expect(await blocked(root, 123)).toBe(true); await expect(claim(root)).rejects.toThrow();
+  });
+
+  it.each(["id", "number", "sha", "repository", "ref", "url", "missing", "malformed", "getter"])("reconciles %s readback with creation facts only", async (field) => {
+    const { root, handle } = await reconciliationAttempt(); const created = reconciliationCreation();
+    let readback: unknown = reconciliationCreation(); let getterCalls = 0;
+    const other = readback as ReturnType<typeof reconciliationCreation>;
+    if (field === "id") other.id++;
+    if (field === "number") { other.number++; other.html_url = `https://github.com/acme/example/pull/${other.number}`; }
+    if (field === "sha") other.base.sha = "c".repeat(40);
+    if (field === "repository") other.base.repo.full_name = "acme/other";
+    if (field === "ref") other.head.ref = "other";
+    if (field === "url") other.html_url += "?raw=secret";
+    if (field === "missing") readback = undefined;
+    if (field === "malformed") readback = { raw: "UNTRUSTED RESPONSE METADATA" };
+    if (field === "getter") Object.defineProperty(other, "id", { get() { getterCalls++; return 501; } });
+    const result = await recordPublicationPullRequestReadback(handle, created, readback);
+    expect(getterCalls).toBe(0);
+    expect(result).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request", pullRequest: creationEvidence,
+      authority: "none", barrier: "retained" });
+    expect(await pairRecord(root, "reconcile-required")).toMatchObject({ reason: "verification-failed" });
+    expect(await readdir(barrier(root))).not.toContain("010-published.json");
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", pullRequest: creationEvidence });
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it.each(["missing", "malformed", "wrong-sha", "getter", "unbound"])("never adopts readback when creation or binding is %s", async (kind) => {
+    const root = await directory();
+    const attempt = kind === "unbound" ? { root, handle: await throughBranch(root) } : await reconciliationAttempt();
+    if (kind === "unbound") await recordPublicationPullRequestAttempt(attempt.handle);
+    let created: unknown = reconciliationCreation(); let getterCalls = 0;
+    if (kind === "missing") created = undefined;
+    if (kind === "malformed") created = [];
+    if (kind === "wrong-sha") (created as ReturnType<typeof reconciliationCreation>).head.sha = "c".repeat(40);
+    if (kind === "getter") Object.defineProperty(created, "html_url", { get() { getterCalls++; return creationEvidence.url; } });
+    const result = await recordPublicationPullRequestReadback(attempt.handle, created, reconciliationCreation());
+    expect(getterCalls).toBe(0); expect(result.pullRequest).toBeUndefined();
+    expect(result).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request", authority: "none", barrier: "retained" });
+    const record = await pairRecord(attempt.root, "reconcile-required"); expect(record.pullRequest).toBeUndefined();
+    expect(await closePublicationAttempt(attempt.handle)).toMatchObject({ phase: "reconcile-required" });
+    expect(await blocked(attempt.root, 123)).toBe(true);
+  });
+
+  it.each([true, false])("journals pre-cancelled work with valid creation facts only when available: %s", async (valid) => {
+    const controller = new AbortController(); const { root, handle } = await reconciliationAttempt(undefined, controller.signal);
+    controller.abort();
+    const result = await recordPublicationPullRequestReadback(handle, valid ? reconciliationCreation() : null, reconciliationCreation());
+    expect(result).toMatchObject({ phase: "reconcile-required", authority: "none", barrier: "retained" });
+    expect(result.pullRequest).toEqual(valid ? creationEvidence : undefined);
+    expect(await pairRecord(root, "reconcile-required")).toMatchObject({ reason: "cancelled" });
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required" });
+  });
+
+  it.each(["audit", "sync"])("does not return successful publication when cancelled during %s", async (point) => {
+    const controller = new AbortController(); const { root, handle } = await reconciliationAttempt(undefined, controller.signal);
+    if (point === "sync") io.onSync = (location) => { if (location.endsWith("010-published.json")) controller.abort(); };
+    const pending = recordPublicationPullRequestReadback(handle, reconciliationCreation(), reconciliationCreation());
+    if (point === "audit") queueMicrotask(() => controller.abort());
+    await expect(pending).rejects.toThrow("manual reconciliation"); io.onSync = undefined;
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request",
+      pullRequest: creationEvidence, authority: "none", barrier: "retained" });
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it.each(["writeFile", "sync", "close"] as const)("keeps known facts when %s interrupts recording", async (method) => {
+    const { root, handle } = await reconciliationAttempt();
+    io.fault = { method, part: "010-published.json" };
+    await expect(recordPublicationPullRequestReadback(handle, reconciliationCreation(), reconciliationCreation())).rejects.toThrow();
+    expect(io.fault.fired).toBe(true); io.fault = undefined;
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request",
+      pullRequest: creationEvidence, authority: "none", barrier: "retained" });
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it("retains creation facts even when the pre-write audit fails", async () => {
+    const { root, handle } = await reconciliationAttempt();
+    await writeFile(path.join(barrier(root), "009-pr-write-attempted.json"), "{interrupted");
+    await expect(recordPublicationPullRequestReadback(handle, reconciliationCreation(), reconciliationCreation())).rejects.toThrow();
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", pullRequest: creationEvidence,
+      authority: "none", barrier: "retained" });
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it("allows one consumer and refuses duplicate, concurrent and invalid-phase calls", async () => {
+    const { root, handle } = await reconciliationAttempt();
+    const results = await Promise.allSettled([1, 2].map(() => recordPublicationPullRequestReadback(handle,
+      reconciliationCreation(), reconciliationCreation())));
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+    expect((await readdir(barrier(root))).filter((name) => name.startsWith("010-"))).toEqual(["010-published.json"]);
+    await expect(recordPublicationPullRequestReadback(handle, reconciliationCreation(), reconciliationCreation())).rejects.toThrow();
+    const earlyRoot = await directory(); const early = await claim(earlyRoot);
+    await expect(recordPublicationPullRequestReadback(early, reconciliationCreation(), reconciliationCreation())).rejects.toThrow();
+    expect((await readdir(barrier(earlyRoot))).filter((name) => name.startsWith("001-"))).toEqual([]);
+    expect(describePublicationAttempt(early).pullRequest).toBeUndefined();
+    expect(await blocked(earlyRoot, 123)).toBe(true);
+  });
+});

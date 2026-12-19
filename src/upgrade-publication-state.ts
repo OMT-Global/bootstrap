@@ -6,7 +6,7 @@ import { z } from "zod";
 import { containsCredential } from "./provenance.js";
 import { readNativePrepublicationOperation, type NativePrepublicationOperation } from "./upgrade-native-operation.js";
 import { readRuntimePolicy, type RuntimePolicy } from "./upgrade-runtime-policy.js";
-import { inspectUpgradePrCreation } from "./upgrade-pr-readback.js";
+import { compareUpgradePrReadback, inspectUpgradePrCreation } from "./upgrade-pr-readback.js";
 
 const oid = z.string().regex(/^[a-f0-9]{40}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -305,6 +305,30 @@ export async function recordPublicationPullRequestReconciliation(handle: Publica
     if (!observed) throw fail();
     const parsedReason = reasonSchema.parse(reason);
     return await transition(handle, ["pr-write-attempted"], "reconcile-required", { pullRequest: observed, reason: parsedReason });
+  } catch { value.failed = true; throw fail(); }
+}
+/** Structural pair agreement is bookkeeping, not independent transport, freshness or authority.
+ * Invalid/lost readback retains only validated creation facts for reconciliation, never a retry. */
+export async function recordPublicationPullRequestReadback(handle: PublicationAttempt, created: unknown,
+  readback: unknown): Promise<PublicationRecoveryFacts> {
+  const value = owned(handle);
+  try {
+    demand(!value.failed && value.record.phase === "pr-write-attempted");
+    const expected = value.prDefaultBranch === undefined ? undefined : {
+      repository: value.intent.repository, repositoryId: value.intent.repositoryId, baseCommit: value.intent.baseCommit,
+      candidateCommit: value.intent.candidateCommit, branch: value.intent.branch, defaultBranch: value.prDefaultBranch
+    };
+    // Both pure inspections and the retained snapshot precede the first await.
+    const creation = expected ? inspectUpgradePrCreation(expected, created) : undefined;
+    const pair = expected ? compareUpgradePrReadback(expected, created, readback) : undefined;
+    // Keep known public facts even if the transition fails during its initial audit.
+    if (creation) value.record = { ...value.record, pullRequest: creation };
+    if (!value.signal?.aborted && creation && pair && pair.number === creation.number && pair.url === creation.url) {
+      return await transition(handle, ["pr-write-attempted"], "published", { pullRequest: creation });
+    }
+    return await transition(handle, ["pr-write-attempted"], "reconcile-required", {
+      ...(creation ? { pullRequest: creation } : {}), reason: value.signal?.aborted ? "cancelled" : "verification-failed"
+    });
   } catch { value.failed = true; throw fail(); }
 }
 export async function recordPublicationReconciliation(handle: PublicationAttempt, reason: PublicationReconciliationReason): Promise<PublicationRecoveryFacts> {

@@ -695,3 +695,73 @@ describe("declared exception count (ordinary successful opt-in report only)", ()
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });
+
+describe("incomplete PR preview through real governance", () => {
+  it.each([0, 2])("renders safe draft material with %i declarations without new fetches", async (count) => {
+    for (let index = 0; index < count; index++) {
+      const exception = { id: `SECRET-ID-${index}`, policy: "secret-policy", scope: "repository", rationale: "secret-rationale",
+        approvedBy: "secret-actor", issue: "https://github.com/OMT-Global/bootstrap/issues/62", permanent: false, expiresAt: "2099-01-01" };
+      source(1).manifest.exceptions.push(exception);
+      fixtures.records.push(recordDecision(101 + index, { schemaVersion: 1, kind: "exception", cohort: 100,
+        repositoryId: 1, targetDigest: target.digest, exceptionDigest: runtimeDigest(exception), expiresAt: exception.expiresAt }));
+    }
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-preview-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, JSON.stringify(request()));
+      const fetchMock = vi.mocked(fetch);
+      fetchMock.mockClear();
+      const prior = await runGovernedUpgradeCommand(filename, { json: true, policyEvidence: true });
+      const reads = fetchMock.mock.calls.length;
+      fetchMock.mockClear();
+      const result = await runGovernedUpgradeCommand(filename, { json: true, policyEvidence: true, prPreview: true });
+      expect(result.exitCode).toBe(0);
+      expect(fetchMock.mock.calls.length).toBe(reads);
+      const { prPreview, ...unchanged } = JSON.parse(result.output);
+      expect(JSON.stringify(unchanged, null, 2)).toBe(prior.output);
+      expect(prPreview.title).toMatch(/DRAFT.*INCOMPLETE/);
+      expect(prPreview.body).toContain(`Declared exceptions: ${count}`);
+      expect(prPreview.body).toContain("exception review");
+      expect(prPreview.body).toContain(`https://github.com/OMT-Global/flow/compare/${source(1).sourceBinding.commit}..${source(1).targetBinding.commit}`);
+      for (const token of [source(1).sourceBinding.canonicalSha256, target.digest, "candidate", "tests", "provenance", "independent review", "no authority", "auto-merge"]) expect(prPreview.body).toContain(token);
+      expect(JSON.stringify(prPreview)).not.toMatch(/SECRET-ID|secret-policy|secret-rationale|secret-actor|\/fixture\//);
+      fetchMock.mockClear();
+      const human = await runGovernedUpgradeCommand(filename, { prPreview: true });
+      expect(human.exitCode).toBe(0);
+      expect(fetchMock.mock.calls.length).toBe(reads);
+      expect(human.output).toContain(prPreview.title);
+      expect(human.output).toContain(prPreview.body);
+      expect(prior.output).not.toContain("prPreview");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  it.each([false, true])("omits preview on blocked output (publish=%s)", async (publish) => {
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-preview-block-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, "{}");
+      for (const json of [false, true]) {
+        const prior = await runGovernedUpgradeCommand(filename, { json, publish });
+        const result = await runGovernedUpgradeCommand(filename, { json, publish, prPreview: true });
+        expect(result).toEqual(prior);
+        expect(result.exitCode).toBe(1);
+        expect(result.output).not.toMatch(/prPreview|DRAFT|INCOMPLETE/);
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+});
+
+it("withholds PR preview when real governance lacks an exception decision", async () => {
+  source(1).manifest.exceptions.push({ id: "HIDDEN-EXCEPTION", policy: "hidden-policy", scope: "repository", rationale: "hidden-rationale",
+    approvedBy: "operator", issue: "https://github.com/OMT-Global/bootstrap/issues/62", permanent: false, expiresAt: "2099-01-01" });
+  const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-preview-decision-"));
+  const filename = path.join(directory, "request.json");
+  try {
+    await writeFile(filename, JSON.stringify(request()));
+    const prior = await runGovernedUpgradeCommand(filename, { json: true });
+    const result = await runGovernedUpgradeCommand(filename, { json: true, prPreview: true });
+    expect(result).toEqual(prior);
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.output).reason).toBe("exception-decision-required");
+    expect(result.output).not.toMatch(/prPreview|HIDDEN|hidden-policy|hidden-rationale/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

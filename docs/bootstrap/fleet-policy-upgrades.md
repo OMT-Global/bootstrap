@@ -145,3 +145,26 @@ Reconciliation creates a new branch and refuses to reset an existing branch with
 If apply, staging, or commit fails with dirty output, reconciliation leaves those files and the index on the recovery branch. A subsequent apply is blocked while that worktree is dirty, even if its generated files already match the templates. Inspect the status, diff, staged diff, and reported branch before manually completing or reverting the attempt. Do not interpret matching files as proof that a commit, push, or PR succeeded.
 
 After a clean commit, reconciliation attempts to restore the starting branch even if push or PR creation failed. Recovery commits remain on the reconciliation branch. If restoration also fails, the report records both errors; if the PR was already created, its URL remains in the failed result. Inspect local and remote state before resuming an interrupted run, since a process killed before report completion cannot record its final outcome.
+
+### Incomplete PR text preview (`--pr-preview`)
+
+Ordinary `bootstrap upgrade-public-repository --request ./upgrade-request.json --pr-preview`
+adds an explicitly incomplete DRAFT title and Markdown body. With `--json`, these are
+`prPreview.title` and `prPreview.body`. It can be combined with `--policy-evidence`;
+without either flag, prior output is unchanged. The protected reader does not gain this option.
+
+The preview reuses owned policy evidence without additional reads. Only validated scalar
+versions, digests, commits, risk, role and declaration count enter its fixed prose; an
+unavailable declaration array is labeled unavailable, never zero. Counts are not approvals;
+exception review remains separate. The fixed publisher two-dot comparison is not proof of
+tests or a policy-only diff. Major upgrades still require notification and an accepted ADR.
+Candidate commit/diff, executed tests, provenance and independent review remain explicitly
+missing. No pilot pass, approval, authority or auto-merge is asserted; no PR is created.
+Blocked and `--publish` reports contain no preview. Existing gates and publication limits remain.
+
+Preview display bounds do not restrict valid canonical decimal policy versions: numeric
+components may be arbitrarily long, without coercion or relaxed syntax. Titles longer
+than 256 characters use a fixed incomplete-draft fallback. Body versions remain exact
+through 1024 characters per token; larger valid tokens are explicitly labeled
+`[version omitted: exceeds 1024 characters]`, never silently truncated. Digests and
+the exact publisher comparison remain present. Invalid tokens are rejected before display.

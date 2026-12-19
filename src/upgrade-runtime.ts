@@ -1,3 +1,4 @@
+import { buildPrPreview, type PrPreview } from "./upgrade-pr-preview.js";
 import path from "node:path";
 
 import { discoverPublicManifests } from "./upgrade-discovery.js";
@@ -27,6 +28,7 @@ type GovernedUpgradeReport = BlockedReport | (typeof reportScope & {
   independentReview: "pending";
   publicationBlockers: string[];
   policyEvidence?: BoundComparisonView;
+  prPreview?: PrPreview;
   declaredExceptionCount?: number;
 });
 type PilotCiReport = {
@@ -42,7 +44,7 @@ function blocked(reason: string): BlockedReport {
 }
 
 /** Read the enrolled public fleet and plan one selected repository without preparing or publishing a candidate. */
-export async function runGovernedUpgrade(input: unknown, options: { signal?: AbortSignal; policyEvidence?: boolean } = {}): Promise<GovernedUpgradeReport> {
+export async function runGovernedUpgrade(input: unknown, options: { signal?: AbortSignal; policyEvidence?: boolean; prPreview?: boolean } = {}): Promise<GovernedUpgradeReport> {
   const deadline = AbortSignal.timeout(PLAN_DEADLINE_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   let unavailable = "request-invalid";
@@ -64,11 +66,14 @@ export async function runGovernedUpgrade(input: unknown, options: { signal?: Abo
     const { repositoryId, baseCommit, cohortComment, targetDigest, plan, independentReview } = observation;
     const base = { ...reportScope, status: "planned" as const, repositoryId, baseCommit, cohortComment, targetDigest, plan,
       independentReview, publicationBlockers };
-    if (!options.policyEvidence) return base;
+    if (!options.policyEvidence && !options.prPreview) return base;
     const policyEvidence = buildBoundComparisonView(observation);
     const exceptions = readOwnedPolicyObservation(readOwnedGovernance(observation).policy).manifest?.exceptions;
-    return { ...base, policyEvidence,
-      ...(Array.isArray(exceptions) ? { declaredExceptionCount: exceptions.length } : {}) };
+    const count = Array.isArray(exceptions) ? exceptions.length : undefined;
+    return { ...base,
+      ...(options.policyEvidence ? { policyEvidence, ...(count !== undefined ? { declaredExceptionCount: count } : {}) } : {}),
+      ...(options.prPreview ? { prPreview: buildPrPreview({ evidence: policyEvidence, baseCommit,
+        risk: plan.risk, role: plan.role, declaredExceptionCount: count }) } : {}) };
   } catch (error) {
     // Observation failure codes are fixed producer diagnostics. Other errors may carry paths or raw input.
     return blocked(signal.aborted ? "aborted-or-deadline" : error instanceof ObservationFailure ? error.code : unavailable);
@@ -108,13 +113,14 @@ function formatGovernedUpgrade(report: GovernedUpgradeReport): string {
       `Publisher compare: ${ev.publisherCompareUrl}`
     );
   }
+  if (report.prPreview) lines.push("PR preview (DRAFT; INCOMPLETE)", report.prPreview.title, report.prPreview.body);
   return lines.join("\n");
 }
 
 export async function runGovernedUpgradeCommand(
-  requestPath: string, options: { json?: boolean; publish?: boolean; policyEvidence?: boolean }
+  requestPath: string, options: { json?: boolean; publish?: boolean; policyEvidence?: boolean; prPreview?: boolean }
 ): Promise<{ output: string; exitCode: number }> {
-  const report = options.publish ? blocked("publication-unavailable") : await useRequestFile(requestPath, (input) => runGovernedUpgrade(input, options.policyEvidence ? { policyEvidence: true } : {}));
+  const report = options.publish ? blocked("publication-unavailable") : await useRequestFile(requestPath, (input) => runGovernedUpgrade(input, { ...(options.policyEvidence ? { policyEvidence: true } : {}), ...(options.prPreview ? { prPreview: true } : {}) }));
   return {
     output: options.json ? JSON.stringify(report, null, 2) : formatGovernedUpgrade(report),
     exitCode: report.status === "planned" ? 0 : 1

@@ -122,7 +122,11 @@ After confirmed push, independently read the exact branch and commit, recheck th
 
 ## 7. Failure and retry state
 
-Define a deterministic operation id from numeric repository id, base commit, candidate commit, target policy binding and reviewed publication intent. Use that id in the branch and immutable attempt record. Independently acquire an exclusive unresolved-attempt barrier keyed only by numeric repository id, before preparing a publication attempt. A leftover barrier blocks every new candidate/target/cohort for that repository until explicit human reconciliation; changing a timestamp, signature, candidate hash, operation id or branch suffix cannot bypass it. Store the exact operation/candidate inside the barrier record. Dry-run may still inspect and report the block.
+**Branch identity and operation identity (option B, 2026-12-19).** Freeze the exact generated branch in the commit plan before validation and signing. Review that same ref with the signed candidate. Do not derive the branch from the final operation id: that id depends on the reviewed candidate and the commit plan, which already binds the branch. A branch change invalidates the plan; prepare, validate, sign and review again. Never rename a reviewed ref in place.
+
+After review, derive the deterministic operation id from the complete operation context below, including the numeric repository id, base and candidate commits, planned branch, target policy binding and reviewed publication intent. Bind that id to the exact ref and candidate in the immutable attempt record and publication provenance, not in the branch name. Reject drift in any binding before a write. Do not reinterpret or migrate an existing attempt under a different id.
+
+Independently acquire an exclusive unresolved-attempt barrier keyed only by numeric repository id, before preparing a publication attempt. A leftover barrier blocks every new candidate/target/cohort for that repository until explicit human reconciliation; changing a timestamp, signature, candidate hash, operation id or branch suffix cannot bypass it. Store the exact operation/candidate inside the barrier record. Dry-run may still inspect and report the block.
 
 | State | Next permitted action | Failure behavior |
 | --- | --- | --- |

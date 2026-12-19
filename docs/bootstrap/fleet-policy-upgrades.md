@@ -178,3 +178,11 @@ from the owned runtime governance repository/issue and selected validated cohort
 No request URL or prose is used, and no new reads occur. The pure formatter permits an
 absent record (explicitly unavailable), but rejects a supplied unsafe slug or nonpositive,
 non-safe-integer issue/comment ID. No completion or closure assertion is made.
+
+Successful ordinary dry-run reports project the selected repository's nonempty declared
+exceptions as a separate human-review requirement, even when exact exception decisions
+already satisfied governance. An otherwise eligible plan row is reported as review-required
+without contradictory eligibility prose; existing representative and major/minor review
+requirements remain. This is report-only, not an assertion that approval is absent or present.
+Owned observations and gates are unchanged. No IDs/details or another repository's declarations
+are reported, and declaration counts remain limited to the existing opt-in presentation.

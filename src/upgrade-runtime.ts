@@ -63,12 +63,19 @@ export async function runGovernedUpgrade(input: unknown, options: { signal?: Abo
       publicationBlockers.push("publication-attempt-blocked");
     }
     signal.throwIfAborted();
-    const { repositoryId, baseCommit, cohortComment, targetDigest, plan, independentReview } = observation;
+    const { repositoryId, baseCommit, cohortComment, targetDigest, plan: observedPlan, independentReview } = observation;
+    const exceptions = readOwnedPolicyObservation(readOwnedGovernance(observation).policy).manifest?.exceptions;
+    const exceptionReview = "Applicable exceptions require human review before a fleet upgrade PR.";
+    const plan: FleetUpgradePlanEntry = Array.isArray(exceptions) && exceptions.length > 0 ? {
+      ...observedPlan,
+      status: observedPlan.status === "eligible" ? "review-required" : observedPlan.status,
+      reason: observedPlan.status === "eligible" ? exceptionReview
+        : observedPlan.reason.includes(exceptionReview) ? observedPlan.reason : `${observedPlan.reason} ${exceptionReview}`
+    } : observedPlan;
     const base = { ...reportScope, status: "planned" as const, repositoryId, baseCommit, cohortComment, targetDigest, plan,
       independentReview, publicationBlockers };
     if (!options.policyEvidence && !options.prPreview) return base;
     const policyEvidence = buildBoundComparisonView(observation);
-    const exceptions = readOwnedPolicyObservation(readOwnedGovernance(observation).policy).manifest?.exceptions;
     const count = Array.isArray(exceptions) ? exceptions.length : undefined;
     const governance = options.prPreview ? readRuntimePolicy(policy).projection.governance : undefined;
     return { ...base,

@@ -289,7 +289,7 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
         return;
       }
-      process.stdout.write(`${plan.map((entry) => `- [${entry.status}] ${entry.repo} (${entry.repoClass}, ${entry.risk}, ${entry.role}): ${entry.reason}`).join("\n")}\n`);
+      process.stdout.write(`${plan.map((entry) => `- [${entry.status}] ${entry.repo} (${entry.repoClass}, ${entry.risk}, ${entry.role}): ${entry.reason}${entry.status === "blocked" && entry.exceptionId ? " A recorded exception also requires human review before a fleet upgrade PR." : ""}`).join("\n")}\n`);
     });
 
   const apply = program.command("apply").description("Apply one bootstrap target.");

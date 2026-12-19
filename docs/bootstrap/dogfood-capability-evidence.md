@@ -2,6 +2,14 @@
 
 Governing issue: [#63](https://github.com/OMT-Global/bootstrap/issues/63).
 
+## Verification on 2026-12-18
+
+Coordinator verification at [Flow `2472f87`](https://github.com/OMT-Global/flow/tree/2472f87f62fe2c1960680d0ee59476afd06eda9e) and [Bootstrap `3a70495`](https://github.com/OMT-Global/bootstrap/tree/3a704959ae2ea079f65ab55139e3722e6ae7946b) found repo-only plans with five and 50 unchanged managed outputs respectively, including ownership records. Conformance reported 18 passes for Flow and 17 for Bootstrap, with one license-recognition warning each and zero blockers. Declared labels matched (65 Flow, 30 Bootstrap), as did configured environments (three Flow, four Bootstrap). These observations apply to those revisions and that date only.
+
+One API caveat remains: provisioning requests `allow_fork_syncing: true`, while the API reported `false` for both unlocked non-forks. GitHub describes this flag for locked branches in [Update branch protection](https://docs.github.com/en/rest/branches/branch-protection#update-branch-protection). This difference is neither evidence of failed active enforcement nor evidence of exact byte parity between requested and observed settings.
+
+This bounded verification is not a blanket compliance or release claim. Bootstrap’s [immutable release pilot #27](https://github.com/OMT-Global/bootstrap/issues/27) and the full [dogfood migration #63](https://github.com/OMT-Global/bootstrap/issues/63) remain open.
+
 ## Verification on 2026-12-01
 
 The read-only repository plans found all 50 managed Bootstrap files and all five managed Flow files unchanged. Local conformance reported 17 passes for Bootstrap and 18 for Flow, with zero blockers in either repository. The corrected planner verified CodeQL coverage at both checked commits. [Bootstrap source](https://github.com/OMT-Global/bootstrap/tree/ec091b1c87b3db231fc461240080258c6075d6ea) · [Bootstrap CodeQL run](https://github.com/OMT-Global/bootstrap/actions/runs/46663121866) · [Flow source](https://github.com/OMT-Global/flow/tree/a7d82922dceee4bd356237a21b189f94ce9edfb4) · [Flow CodeQL run](https://github.com/OMT-Global/flow/actions/runs/46185958555)

@@ -632,3 +632,66 @@ describe("policy-evidence repository comparison (actual governance, opt-in --pol
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });
+
+describe("declared exception count (ordinary successful opt-in report only)", () => {
+  function declare(count: number, decisions = true) {
+    for (let index = 0; index < count; index++) {
+      const exception = { id: `PRIVATE-EX-${index}`, policy: "private-policy", scope: "repository", rationale: "private-rationale",
+        approvedBy: "private-actor", issue: "https://github.com/OMT-Global/bootstrap/issues/62", permanent: false, expiresAt: "2099-01-01" };
+      source(1).manifest.exceptions.push(exception);
+      if (decisions) fixtures.records.push(recordDecision(101 + index, { schemaVersion: 1, kind: "exception", cohort: 100,
+        repositoryId: 1, targetDigest: target.digest, exceptionDigest: runtimeDigest(exception), expiresAt: exception.expiresAt }));
+    }
+  }
+  it.each([0, 1, 2])("reports only selected declaration count %i, with no extra fetches or default change", async (count) => {
+    declare(count);
+    source(2).manifest.exceptions.push({ id: "OTHER-REPOSITORY-DECLARATION", permanent: false, expiresAt: "2099-01-01" });
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-declared-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, JSON.stringify(request()));
+      const fetchMock = vi.mocked(fetch);
+      fetchMock.mockClear();
+      const defaults = await runGovernedUpgradeCommand(filename, { json: true });
+      const reads = fetchMock.mock.calls.length;
+      expect(reads).toBeGreaterThan(0);
+      expect(defaults.exitCode).toBe(0);
+      expect(defaults.output).not.toContain("declaredExceptionCount");
+      fetchMock.mockClear();
+      const opt = await runGovernedUpgradeCommand(filename, { json: true, policyEvidence: true });
+      expect(opt.exitCode).toBe(0);
+      expect(fetchMock.mock.calls.length).toBe(reads);
+      const report = JSON.parse(opt.output);
+      expect(report.declaredExceptionCount).toBe(count);
+      expect(report.policyEvidence).toEqual(buildBoundComparisonView(await observe()));
+      const { declaredExceptionCount: _count, policyEvidence: _evidence, ...unchanged } = report;
+      expect(JSON.stringify(unchanged, null, 2)).toBe(defaults.output);
+      fetchMock.mockClear();
+      const human = await runGovernedUpgradeCommand(filename, { policyEvidence: true });
+      expect(human.exitCode).toBe(0);
+      expect(fetchMock.mock.calls.length).toBe(reads);
+      expect(human.output.split("\n")).toContain(`Declared exceptions: ${count} (declarations only; not approval).`);
+      const defaultHuman = await runGovernedUpgradeCommand(filename, {});
+      expect(defaultHuman.output).not.toContain("Declared exceptions:");
+      for (const output of [opt.output, human.output]) {
+        expect(output).not.toMatch(/PRIVATE-EX|private-policy|private-rationale|private-actor|\/fixture\//);
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  it.each(["missing-decision", "unavailable-array", "publish"] as const)("omits counts and evidence when %s blocks", async (cause) => {
+    declare(1, cause !== "missing-decision");
+    if (cause === "unavailable-array") delete source(1).manifest.exceptions;
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-declared-block-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, JSON.stringify(request()));
+      for (const json of [false, true]) {
+        const result = await runGovernedUpgradeCommand(filename, { json, policyEvidence: true, publish: cause === "publish" });
+        expect(result.exitCode).toBe(1);
+        expect(result.output).not.toMatch(/declaredExceptionCount|Declared exceptions:|policyEvidence|PRIVATE-EX|private-rationale|\/fixture\//);
+        if (json && cause === "missing-decision") expect(JSON.parse(result.output).reason).toBe("exception-decision-required");
+        if (json && cause === "publish") expect(JSON.parse(result.output).reason).toBe("publication-unavailable");
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+});

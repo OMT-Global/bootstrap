@@ -27,6 +27,7 @@ type GovernedUpgradeReport = BlockedReport | (typeof reportScope & {
   independentReview: "pending";
   publicationBlockers: string[];
   policyEvidence?: BoundComparisonView;
+  declaredExceptionCount?: number;
 });
 type PilotCiReport = {
   repository: string;
@@ -63,7 +64,11 @@ export async function runGovernedUpgrade(input: unknown, options: { signal?: Abo
     const { repositoryId, baseCommit, cohortComment, targetDigest, plan, independentReview } = observation;
     const base = { ...reportScope, status: "planned" as const, repositoryId, baseCommit, cohortComment, targetDigest, plan,
       independentReview, publicationBlockers };
-    return options.policyEvidence ? { ...base, policyEvidence: buildBoundComparisonView(observation) } : base;
+    if (!options.policyEvidence) return base;
+    const policyEvidence = buildBoundComparisonView(observation);
+    const exceptions = readOwnedPolicyObservation(readOwnedGovernance(observation).policy).manifest?.exceptions;
+    return { ...base, policyEvidence,
+      ...(Array.isArray(exceptions) ? { declaredExceptionCount: exceptions.length } : {}) };
   } catch (error) {
     // Observation failure codes are fixed producer diagnostics. Other errors may carry paths or raw input.
     return blocked(signal.aborted ? "aborted-or-deadline" : error instanceof ObservationFailure ? error.code : unavailable);
@@ -91,6 +96,9 @@ function formatGovernedUpgrade(report: GovernedUpgradeReport): string {
     "Independent review is pending. Publication is unavailable.",
     ...publicationBlockers.map((reason) => `- ${reason}`)
   ];
+  if (report.declaredExceptionCount !== undefined) {
+    lines.push(`Declared exceptions: ${report.declaredExceptionCount} (declarations only; not approval).`);
+  }
   if (report.policyEvidence) {
     const ev = report.policyEvidence;
     lines.push(

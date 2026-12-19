@@ -50,6 +50,50 @@ describe("runConformance", () => {
     expect(report.exitCode).toBe(1);
   });
 
+  it.each([false, true])("verifies unchanged projected digests without local state (stale=%s)", async (stale) => {
+    const { directory, manifest } = await ownershipFixture();
+    try {
+      await rm(path.join(directory, ".bootstrap/bootstrap-state.json"));
+      await expect(readFile(path.join(directory, ".bootstrap/bootstrap-state.json"))).rejects.toMatchObject({ code: "ENOENT" });
+      const sidecarPath = path.join(directory, ".bootstrap/managed-files.json");
+      const before = await readFile(path.join(directory, "CONTRIBUTING.md"), "utf8");
+      if (stale) {
+        const sidecar = JSON.parse(await readFile(sidecarPath, "utf8"));
+        sidecar.managedFiles["CONTRIBUTING.md"].sha256 = "b".repeat(64);
+        await writeFile(sidecarPath, JSON.stringify(sidecar));
+      }
+      const report = await runConformance(manifest, directory);
+      expect(report.exitCode).toBe(stale ? 1 : 0);
+      expect(report.results).toContainEqual(expect.objectContaining({
+        ruleId: "PRS-OWNERSHIP-001", severity: stale ? "blocking" : "pass",
+        evidence: [".bootstrap/managed-files.json"]
+      }));
+      expect(report.results).not.toContainEqual(expect.objectContaining({
+        ruleId: "PRS-OWNERSHIP-001", severity: stale ? "pass" : "blocking",
+        evidence: [".bootstrap/managed-files.json"]
+      }));
+      expect(await readFile(path.join(directory, "CONTRIBUTING.md"), "utf8")).toBe(before);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts recorded prior content during planned regeneration with local state", async () => {
+    const { directory, manifest } = await ownershipFixture();
+    try {
+      const prior = await readFile(path.join(directory, "README.md"), "utf8");
+      manifest.project.name = "renamed-sidecar-validation";
+      const report = await runConformance(manifest, directory);
+      expect(report.results.filter((entry) => entry.ruleId === "PRS-OWNERSHIP-001" && entry.severity === "blocking")).toEqual([]);
+      expect(report.results).toContainEqual(expect.objectContaining({
+        ruleId: "PRS-OWNERSHIP-001", severity: "pass", evidence: [".bootstrap/managed-files.json"]
+      }));
+      expect(await readFile(path.join(directory, "README.md"), "utf8")).toBe(prior);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("reports an intact complete ownership sidecar as valid", async () => {
     const { directory, manifest } = await ownershipFixture();
     const report = await runConformance(manifest, directory);

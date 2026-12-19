@@ -1107,11 +1107,13 @@ export async function runConformance(manifest: BootstrapManifest, targetDir: str
     }
   }
   const missingRequiredFiles: string[] = [];
+  const unchangedManagedHashes = new Map<string, string>();
   for (const file of selectedManagedFiles) {
     const existing = flowSecurityPolicy && file.path === "SECURITY.md"
       ? (policyInput?.kind === "supported" ? policyInput.text : undefined)
       : await readTextIfExists(path.join(targetDir, file.path));
     if (existing === undefined) missingRequiredFiles.push(file.path);
+    if (existing === file.contents) unchangedManagedHashes.set(file.path, sha256(file.contents));
   }
   const requiredFileResults = !projection
     ? [result("PRS-REQUIRED-FILE-001", "blocking", ["Managed artifact projection is unavailable because the declared Flow policy could not be resolved."], "Restore the pinned local policy before evaluating dependent required artifacts.")]
@@ -1365,7 +1367,13 @@ export async function runConformance(manifest: BootstrapManifest, targetDir: str
     results.push(result("PRS-OWNERSHIP-001", "blocking", [OWNERSHIP_SIDECAR_PATH], "Restore the managed artifact projection before verifying ownership metadata."));
   } else {
     try {
-      parseOwnershipSidecar(ownershipRaw, projection.files);
+      const ownership = parseOwnershipSidecar(ownershipRaw, projection.files);
+      // Reuse required-file observations, including the dedicated Flow policy input.
+      for (const [filePath, digest] of unchangedManagedHashes) {
+        if (ownership.hashes[filePath] !== digest) {
+          throw new Error("Unchanged managed content has a stale recorded digest.");
+        }
+      }
       results.push(result("PRS-OWNERSHIP-001", "pass", [OWNERSHIP_SIDECAR_PATH], "Keep the ownership sidecar under Bootstrap management."));
     } catch {
       results.push(result("PRS-OWNERSHIP-001", "blocking", [OWNERSHIP_SIDECAR_PATH], "Regenerate the invalid or incomplete Bootstrap ownership sidecar."));

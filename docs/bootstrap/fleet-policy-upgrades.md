@@ -116,6 +116,12 @@ version (never inferred from tag refs), plus a publisher compare link
 `https://github.com/OMT-Global/flow/compare/<source>..<target>` built only from verified observations and
 immutable 40-hex commit SHAs (a two-dot range, so divergent histories cannot hide a changed file).
 
+Successful opt-in reports also show the selected repository's declared exception count
+(`declaredExceptionCount` at JSON top level), including zero when the owned manifest's
+`exceptions` array is available. The count is declarations only, not approval, and
+reveals no exception IDs or details. It is omitted when the array is unavailable and
+from default, blocked, and publication-unavailable reports. No additional reads occur.
+
 Scope and limits: this is an ordinary `bootstrap` dry-run feature ONLY; the packaged protected
 `bootstrap-fleet-read` reader does not accept `--policy-evidence` and rejects it as invalid usage
 (status 2) before any installation access. It is a REPOSITORY COMPARISON, not proof of tests and not a

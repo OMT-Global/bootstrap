@@ -469,3 +469,127 @@ describe("one-repository native publication recovery bookkeeping", () => {
     expect(await blocked(path.join(root, "absent-root"), 123)).toBe(true);
   });
 });
+
+
+import { recordPublicationPullRequestReconciliation } from "../src/upgrade-publication-state.js";
+
+// A non-main base is captured from the same owned operation, never from REST data.
+async function reconciliationAttempt(baseRef: unknown = "refs/heads/release/stable", signal?: AbortSignal) {
+  const root = await directory(); const policy = runtimePolicy(root); const intent = envelope();
+  const context = { controllerCommit: policy.controllerCommit, controllerProjectionDigest: policy.projectionDigest,
+    subject: { repository: intent.repository, commitSha: intent.candidateCommit }, repositoryId: String(intent.repositoryId),
+    baseSha: intent.baseCommit, branch: `refs/heads/${intent.branch}`, targetPolicy: { ...intent.target }, baseRef };
+  const native = operation(policy, intent, () => ({ operationId, operationContextSha256: intent.operationContextSha256,
+    context, enrollment: { publisher } }));
+  const handle = await claimPublicationAttempt(policy, native, signal ? { signal } : {}); handles.push(handle);
+  await advanceNative(handle); await recordPublicationBranchAttempt(handle);
+  await recordPublicationBranchObserved(handle, { branch: intent.branch, commitSha: intent.candidateCommit });
+  await recordPublicationPullRequestAttempt(handle);
+  return { root, handle, context };
+}
+function reconciliationCreation() {
+  const intent = envelope();
+  const repo = () => ({ id: intent.repositoryId, full_name: intent.repository, visibility: "public", private: false,
+    fork: false, default_branch: "release/stable" });
+  return { id: 501, number: 17, html_url: "https://github.com/acme/example/pull/17", state: "open", merged: false,
+    closed_at: null, merged_at: null,
+    head: { ref: intent.branch, sha: intent.candidateCommit, repo: repo() },
+    base: { ref: "release/stable", sha: intent.baseCommit, repo: repo() },
+    body: "UNTRUSTED RESPONSE METADATA", draft: true };
+}
+const creationEvidence = Object.freeze({ number: 17, url: "https://github.com/acme/example/pull/17" });
+
+describe("validated creation evidence retained for reconciliation only", () => {
+  it.each(["transport-uncertain", "verification-failed", "cancelled"] as const)("records redacted evidence after %s without publication", async (reason) => {
+    const controller = new AbortController(); const { root, handle, context } = await reconciliationAttempt(undefined, controller.signal);
+    // Capture the original operation binding and response before any asynchronous work.
+    context.baseRef = "refs/heads/main";
+    const created = reconciliationCreation();
+    if (reason === "cancelled") controller.abort();
+    const pending = recordPublicationPullRequestReconciliation(handle, created, reason);
+    created.number = 999; created.html_url = "https://untrusted.test/changed";
+    created.head.sha = "c".repeat(40); created.base.repo.default_branch = "main";
+    const result = await pending;
+    expect(result).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request", authority: "none",
+      barrier: "retained", pullRequest: creationEvidence });
+    expect(Object.isFrozen(result.pullRequest)).toBe(true);
+    const record = JSON.parse(await readFile(path.join(barrier(root), "010-reconcile-required.json"), "utf8"));
+    expect(record).toMatchObject({ schemaVersion: 2, phase: "reconcile-required", lastAttempt: "pull-request",
+      reason, pullRequest: creationEvidence });
+    const persisted = (await Promise.all((await readdir(barrier(root))).map((name) => readFile(path.join(barrier(root), name), "utf8")))).join("");
+    for (const forbidden of ["UNTRUSTED RESPONSE METADATA", "untrusted.test", "defaultBranch", "release/stable", '"draft"']) {
+      expect(persisted).not.toContain(forbidden);
+    }
+    expect(await blocked(root, 123)).toBe(true);
+    await expect(recordPublicationPullRequestAttempt(handle)).rejects.toThrow();
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", pullRequest: creationEvidence,
+      authority: "none", barrier: "retained" });
+    await expect(claim(root)).rejects.toThrow();
+  });
+
+  it.each([null, "main", "refs/heads/", "refs/heads/main\n", "refs/heads/topic.lock", "refs/heads/refs/heads/main",
+    `refs/heads/${envelope().branch}`])("fails closed without a usable private base binding: %s", async (baseRef) => {
+    const { root, handle } = await reconciliationAttempt(baseRef);
+    await expect(recordPublicationPullRequestReconciliation(handle, reconciliationCreation(), "transport-uncertain")).rejects.toThrow();
+    expect(describePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", barrier: "retained" });
+    expect(describePublicationAttempt(handle).pullRequest).toBeUndefined();
+    expect(await readdir(barrier(root))).not.toContain("010-reconcile-required.json");
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it("refuses the old unbound claim without guessing a default branch", async () => {
+    const root = await directory(); const handle = await throughBranch(root); await recordPublicationPullRequestAttempt(handle);
+    await expect(recordPublicationPullRequestReconciliation(handle, reconciliationCreation(), "transport-uncertain")).rejects.toThrow();
+    expect(describePublicationAttempt(handle).pullRequest).toBeUndefined();
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it.each(["repository", "ref", "sha", "url", "id", "timestamp", "getter"])("does not journal an invalid creation %s", async (field) => {
+    const { root, handle } = await reconciliationAttempt(); const created = reconciliationCreation(); let getterCalls = 0;
+    if (field === "repository") created.head.repo.full_name = "acme/other";
+    if (field === "ref") created.base.ref = "main";
+    if (field === "sha") created.head.sha = "c".repeat(40);
+    if (field === "url") created.html_url += "?raw=secret";
+    if (field === "id") created.id = 0;
+    if (field === "timestamp") delete (created as Partial<typeof created>).closed_at;
+    if (field === "getter") Object.defineProperty(created, "html_url", { get() { getterCalls++; return "secret"; } });
+    await expect(recordPublicationPullRequestReconciliation(handle, created, "verification-failed")).rejects.toThrow();
+    expect(getterCalls).toBe(0); expect(describePublicationAttempt(handle).pullRequest).toBeUndefined();
+    expect(await readdir(barrier(root))).not.toContain("010-reconcile-required.json");
+    expect(await blocked(root, 123)).toBe(true);
+  });
+
+  it("permits only one concurrent recording and never a subsequent retry", async () => {
+    const { root, handle } = await reconciliationAttempt();
+    const results = await Promise.allSettled([1, 2].map(() => recordPublicationPullRequestReconciliation(handle,
+      reconciliationCreation(), "transport-uncertain")));
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+    await expect(recordPublicationPullRequestReconciliation(handle, reconciliationCreation(), "transport-uncertain")).rejects.toThrow();
+    expect((await readdir(barrier(root))).filter((name) => name.endsWith("reconcile-required.json"))).toEqual(["010-reconcile-required.json"]);
+    expect(describePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request", pullRequest: creationEvidence });
+  });
+
+  it("rejects invalid phases and reasons without persisting claims", async () => {
+    const root = await directory(); const early = await claim(root);
+    await expect(recordPublicationPullRequestReconciliation(early, reconciliationCreation(), "transport-uncertain")).rejects.toThrow();
+    const { root: other, handle } = await reconciliationAttempt();
+    await expect(recordPublicationPullRequestReconciliation(handle, reconciliationCreation(), "secret-reason" as never)).rejects.toThrow();
+    expect(await readdir(barrier(other))).not.toContain("010-reconcile-required.json");
+    expect(describePublicationAttempt(handle).pullRequest).toBeUndefined();
+    const { handle: published } = await reconciliationAttempt();
+    await recordPublicationPullRequestObserved(published, creationEvidence);
+    await expect(recordPublicationPullRequestReconciliation(published, reconciliationCreation(), "transport-uncertain")).rejects.toThrow();
+  });
+
+  it("retains known redacted facts and barrier if the reconciliation write fails", async () => {
+    const { root, handle } = await reconciliationAttempt();
+    io.fault = { method: "writeFile", part: "010-reconcile-required.json" };
+    await expect(recordPublicationPullRequestReconciliation(handle, reconciliationCreation(), "recording-uncertain")).rejects.toThrow();
+    expect(io.fault.fired).toBe(true); io.fault = undefined;
+    expect(describePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", lastAttempt: "pull-request",
+      authority: "none", barrier: "retained", pullRequest: creationEvidence });
+    await expect(recordPublicationPullRequestReconciliation(handle, reconciliationCreation(), "transport-uncertain")).rejects.toThrow();
+    expect(await closePublicationAttempt(handle)).toMatchObject({ phase: "reconcile-required", pullRequest: creationEvidence });
+    expect(await blocked(root, 123)).toBe(true);
+  });
+});

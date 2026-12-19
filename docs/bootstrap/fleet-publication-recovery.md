@@ -31,4 +31,26 @@ An error during a record write, flush, cancellation check or verification is ter
 
 Every outcome in this component retains the barrier, including a recorded `published` result. Archiving and releasing it after a verified publication requires a genuine completion and credential/resource cleanup receipt from the eventual publisher.
 
-Source tests use temporary local directories and fabricated effect observations. Real provider operations and the separate PR-bound capture remain outside this recovery component.
+### PR observations: known facts are not completion
+
+`recordPublicationPullRequestReadback` consumes `pr-write-attempted` once. It checks creation and readback synchronously against the owned repository identity, reviewed head/base commits and branches, including the default branch captured privately from the verified operation at claim. It does not derive expectations from either response or guess a missing base branch.
+
+- **Matching valid pair:** records `published` bookkeeping with only the number and canonical URL. Both records must agree on PR ID and number as well as the expected repository and refs. Structural agreement proves neither fresh, independent transport nor publication authority; the barrier remains retained and authority remains `none`.
+- **Missing, malformed or conflicting readback:** records `reconcile-required` with `verification-failed`, retaining only independently validated creation number/URL, not facts adopted from readback.
+- **Missing/invalid creation or unavailable binding:** records reconciliation without PR facts, even if readback looks valid. Older claims can lack the private base binding; a plausible URL is not a substitute.
+- **Already cancelled:** records reconciliation with `cancelled`, retaining validated creation facts only when available, even if the pair otherwise matches.
+
+The legacy `recordPublicationPullRequestObserved` records a number/canonical-URL claim; it does not perform the paired checks. `recordPublicationPullRequestReconciliation` separately validates creation against the owned binding for a supplied reconciliation reason. Generic `recordPublicationReconciliation` retains facts already held; it does not validate new PR responses. None performs a remote read or proves completion.
+
+### Cancellation and recording faults
+
+Cancellation or faults during audit, write, flush or subsequent checks can reject the paired call while preserving validated creation facts for `closePublicationAttempt`. Those facts may not have reached a complete durable record. Conversely, a `published` record may already be durable when cancellation or a later fault causes rejection and `reconcile-required` close facts. Preserve both observations; do not rewrite the journal to make them agree or replay the call. A known URL is not completion, retry permission or proof of a fresh independent read.
+
+### Stop and reconcile
+
+1. Stop further writes on uncertainty. Do not retry a push or PR creation, blindly adopt an existing object (including a same-commit branch), delete remote objects, or remove/replace recovery records to clear the barrier. A missing URL does not establish that no remote write occurred.
+2. Before human reconciliation, preserve existing journal evidence and available operation/response observations privately, including the owned intent, last attempted action, returned/close facts and any known public URL. Keep credentials and raw private logs out of public reports and PRs; do not add raw responses to the bounded journal.
+3. Using separately authorized reads, inspect the actual remote repository and PR against the owned intent: numeric repository identity, public/non-fork identity and default branch; canonical PR URL, ID/number and open/merged/closed state; exact head/base repository, ref names and commits. Check the actual branch tip against the reviewed candidate and base binding. Record drift or unavailable evidence for the human rather than guessing, adopting or repairing it. See the [Git transport runbook](fleet-publication-git.md) for new-ref/readback and cleanup boundaries.
+4. Bring discrepancies, cancellation and credential/resource-cleanup uncertainty to human reconciliation. Restart or a changed candidate/branch does not clear the repository-wide barrier. Closing local descriptors or seeing `published` does not release it; the eventual verified completion/cleanup path remains separate integration work.
+
+Source tests use real disposable local Git objects, ephemeral SSH signatures and the real local journal, with synthetic policy/operation/provider observations and explicit test sequencing. They do not constitute a production publisher, live-provider verification or production enforcement of that sequencing. Real provider operations and the separate PR-bound capture remain outside this recovery component.

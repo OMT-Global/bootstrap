@@ -336,3 +336,200 @@ describe("fixed create-only Git branch publication protocol", () => {
     expect(owned.scratch).toHaveLength(0);
   });
 });
+
+
+import * as journal from "../src/upgrade-publication-state.js";
+import * as runtimePolicy from "../src/upgrade-runtime-policy.js";
+import * as nativeOperation from "../src/upgrade-native-operation.js";
+import * as lifecycleFs from "node:fs/promises";
+
+// Explicit test orchestration, not a production publisher or publication authority.
+// Real signed Git objects, local transport and journal APIs compose below; only
+// policy/operation ownership and PR observations are synthetic test inputs.
+describe("offline Git-to-journal lifecycle composition", () => {
+  const policyFixtures = new WeakMap<object, ReturnType<typeof runtimePolicy.readRuntimePolicy>>();
+  const operationFixtures = new WeakMap<object, Awaited<ReturnType<typeof nativeOperation.readNativePrepublicationOperation>>>();
+  beforeEach(() => {
+    const readPolicy = runtimePolicy.readRuntimePolicy;
+    const readOperation = nativeOperation.readNativePrepublicationOperation;
+    vi.spyOn(runtimePolicy, "readRuntimePolicy").mockImplementation((handle) => policyFixtures.get(handle) ?? readPolicy(handle));
+    vi.spyOn(nativeOperation, "readNativePrepublicationOperation").mockImplementation(async (handle) =>
+      operationFixtures.get(handle) ?? await readOperation(handle));
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const publisher = { workflowId: 201, workflowSha: "e".repeat(40), actorId: 202 };
+  const target = { ref: "refs/tags/v1.2.3", commit: "c".repeat(40), sha256: "c".repeat(64) };
+  function stages(commit: string): journal.NativePublicationStage[] {
+    const signingIntentSha256 = "1".repeat(64), publicEnvelopeSha256 = "2".repeat(64), admissionSha256 = "3".repeat(64);
+    const receiptSha256 = "4".repeat(64), captureControlSha256 = "5".repeat(64), dispatchInputSha256 = "6".repeat(64);
+    const authorizationSha256 = "7".repeat(64), correlationNonce = "a".repeat(32);
+    return [
+      { phase: "queue-write-attempted", signingIntentSha256, evidenceRunId: "fixture-evidence", controllerRunId: 203,
+        controllerRunAttempt: 1, controllerWorkflowSha: "d".repeat(40) },
+      { phase: "queue-confirmed", signingIntentSha256, publicEnvelopeSha256, publicReadyVersionId: "fixture-ready" },
+      { phase: "capture-write-attempted", admissionSha256, publicEnvelopeSha256 },
+      { phase: "capture-confirmed", admissionSha256, publicEnvelopeSha256, payloadVersionId: "fixture-payload",
+        receiptSha256, captureControlSha256 },
+      { phase: "export-dispatch-attempted", authorizationId: "fixture-export", authorizationSha256, dispatchInputSha256,
+        correlationNonce, publicEnvelopeSha256, publicReadyVersionId: "fixture-ready", receiptSha256, captureControlSha256 },
+      { phase: "export-confirmed", authorizationSha256, dispatchInputSha256, correlationNonce, publisherRunId: 301,
+        publisherAttempt: 1, ...publisher, artifactId: 302, archiveSha256: "8".repeat(64), envelopeSha256: publicEnvelopeSha256,
+        artifactPath: `provenance/runs/${commit}/fixture-evidence/public-envelope.json` }
+    ];
+  }
+  async function lifecycle(run: (value: {
+    fixture: Awaited<ReturnType<typeof candidate>>; transport: Awaited<ReturnType<typeof prepareReviewedGitTransport>>;
+    handle: journal.PublicationAttempt; controller: AbortController; barrier: string;
+    execute: ReturnType<typeof vi.fn<(command: PublicationGitCommand) => Promise<Buffer>>>;
+    close: () => Promise<journal.PublicationRecoveryFacts>;
+  }) => Promise<void>) {
+    const fixture = await candidate("ordinary"); const controller = new AbortController();
+    const transport = await prepareReviewedGitTransport(fixture.review, controller.signal);
+    const working = owned.scratch.at(-1)!;
+    let pending: journal.PublicationAttempt | undefined;
+    const directory = path.join(root, "journal"); await mkdir(directory, { mode: 0o700 });
+    const projection = { attemptDirectory: directory, repositories: [{ id: 42 }] };
+    const policy = Object.freeze({ controllerCommit: "f".repeat(40), projectionDigest: runtimePolicy.runtimeDigest(projection),
+      requests: 0, receivedBytes: 0 });
+    policyFixtures.set(policy, { projection } as ReturnType<typeof runtimePolicy.readRuntimePolicy>);
+    const operation = Object.freeze({}) as nativeOperation.NativePrepublicationOperation;
+    operationFixtures.set(operation, { operationId: "a".repeat(64), operationContextSha256: "d".repeat(64),
+      context: { controllerCommit: policy.controllerCommit, controllerProjectionDigest: policy.projectionDigest,
+        subject: { repository, commitSha: fixture.candidateCommit }, repositoryId: "42", baseSha: fixture.baseCommit,
+        branch: ref, baseRef: "refs/heads/release/stable", targetPolicy: target }, enrollment: { publisher }
+    } as Awaited<ReturnType<typeof nativeOperation.readNativePrepublicationOperation>>);
+    const barrier = path.join(directory, "repository-42.unresolved");
+    try {
+      pending = await journal.claimPublicationAttempt(policy, operation, { signal: controller.signal });
+      const handle = pending;
+      expect(journal.describePublicationAttempt(handle).intent).toMatchObject({ repository, repositoryId: 42,
+        baseCommit: fixture.baseCommit, candidateCommit: fixture.candidateCommit, branch: ref.slice(11) });
+      for (const stage of stages(fixture.candidateCommit)) await journal.recordNativePublicationStage(handle, stage);
+      const execute = vi.fn(async (command: PublicationGitCommand) => {
+        expect(JSON.parse(await readFile(path.join(barrier, "007-branch-write-attempted.json"), "utf8")))
+          .toMatchObject({ phase: "branch-write-attempted", lastAttempt: "branch" });
+        expect(journal.describePublicationAttempt(handle).phase).toBe("branch-write-attempted");
+        const claimed = claimPendingPublicationGitCommand(transport, command);
+        await claimed.recheck(); if (command.action === "create-ref") claimed.beforeCreate();
+        return localExecution(command);
+      });
+      await run({ fixture, transport, handle, controller, barrier, execute, close: async () => {
+        pending = undefined;
+        return journal.closePublicationAttempt(handle);
+      } });
+    } finally {
+      try {
+        if (pending) {
+          expect(await journal.closePublicationAttempt(pending)).toMatchObject({ authority: "none", barrier: "retained" });
+        }
+        expect(await journal.publicationRepositoryBlocked(policy, 42)).toBe(true);
+        // A fresh claim after descriptor cleanup is still blocked by durable evidence.
+        await expect(journal.claimPublicationAttempt(policy, operation)).rejects.toThrow();
+      } finally {
+        const proof = await disposeReviewedGitTransport(transport);
+        expect(() => assertReviewedGitTransportCleanup(proof, transport)).not.toThrow();
+        await expect(lstat(working)).rejects.toHaveProperty("code", "ENOENT");
+      }
+    }
+  }
+  function prRecord(fixture: Awaited<ReturnType<typeof candidate>>) {
+    const repo = () => ({ id: 42, full_name: repository, visibility: "public", private: false, fork: false, default_branch: "release/stable" });
+    return { id: 501, number: 17, html_url: `https://github.com/${repository}/pull/17`, state: "open", merged: false,
+      closed_at: null, merged_at: null, head: { ref: ref.slice(11), sha: fixture.candidateCommit, repo: repo() },
+      base: { ref: "release/stable", sha: fixture.baseCommit, repo: repo() }, body: "UNTRUSTED-PR-METADATA", draft: true };
+  }
+  async function signedRemote(fixture: Awaited<ReturnType<typeof candidate>>) {
+    expect(git(remote, ["cat-file", "commit", fixture.candidateCommit])).toEqual(git(source, ["cat-file", "commit", fixture.candidateCommit]));
+    const allowed = path.join(root, "lifecycle-allowed-signers");
+    await writeFile(allowed, `fixture ${await readFile(key + ".pub", "utf8")}`);
+    git(remote, ["-c", "gpg.format=ssh", "-c", `gpg.ssh.allowedSignersFile=${allowed}`, "verify-commit", fixture.candidateCommit]);
+  }
+
+  it.each(["matched", "lost", "conflicting"] as const)("composes signed branch transport and %s PR readback", async (kind) => {
+    await lifecycle(async ({ fixture, transport, handle, barrier, execute, close }) => {
+      await journal.recordPublicationBranchAttempt(handle);
+      const branch = await observeReviewedGitRefCreation(transport, execute);
+      expect(execute.mock.calls.map(([command]) => command.action)).toEqual(["create-ref", "read-ref"]);
+      await signedRemote(fixture);
+      await journal.recordPublicationBranchObserved(handle, { branch: branch.branch, commitSha: branch.candidateCommit });
+      expect(JSON.parse(await readFile(path.join(barrier, "008-branch-confirmed.json"), "utf8"))).toMatchObject({ phase: "branch-confirmed" });
+      await journal.recordPublicationPullRequestAttempt(handle);
+      expect(JSON.parse(await readFile(path.join(barrier, "009-pr-write-attempted.json"), "utf8"))).toMatchObject({ phase: "pr-write-attempted" });
+      const created = prRecord(fixture), readback = kind === "lost" ? undefined : prRecord(fixture);
+      if (kind === "conflicting") readback!.id++;
+      if (kind === "matched") readback!.draft = false;
+      const result = await journal.recordPublicationPullRequestReadback(handle, created, readback);
+      const phase = kind === "matched" ? "published" : "reconcile-required";
+      const evidence = { number: 17, url: `https://github.com/${repository}/pull/17` };
+      expect(result).toMatchObject({ phase, lastAttempt: "pull-request", authority: "none", barrier: "retained", pullRequest: evidence });
+      expect(Object.isFrozen(result.pullRequest)).toBe(true);
+      const record = JSON.parse(await readFile(path.join(barrier, `010-${phase}.json`), "utf8"));
+      expect(record).toMatchObject({ phase, lastAttempt: "pull-request", pullRequest: evidence });
+      expect(Object.keys(record).sort()).toEqual(["schemaVersion", "operationId", "owner", "sequence", "previousSha256", "phase",
+        "lastAttempt", "pullRequest", ...(kind === "matched" ? [] : ["reason"])].sort());
+      expect(record.pullRequest).toEqual(evidence); expect(JSON.stringify(record)).not.toContain("UNTRUSTED-PR-METADATA");
+      await expect(observeReviewedGitRefCreation(transport, execute)).rejects.toThrow();
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(await close()).toMatchObject({ phase, lastAttempt: "pull-request", pullRequest: evidence,
+        authority: "none", barrier: "retained" });
+      await expect(journal.recordPublicationPullRequestAttempt(handle)).rejects.toThrow();
+    });
+  });
+
+  it.each(["preexisting", "lost-branch-readback"] as const)("reconciles %s without advancing to PR", async (kind) => {
+    await lifecycle(async ({ fixture, transport, handle, barrier, execute, close }) => {
+      if (kind === "preexisting") git(source, ["push", "--quiet", "--", remote, `${fixture.candidateCommit}:${ref}`]);
+      await journal.recordPublicationBranchAttempt(handle);
+      const run = vi.fn(async (command: PublicationGitCommand) => {
+        const output = await execute(command);
+        if (command.action === "read-ref") throw new Error("Synthetic lost branch observation after real local read");
+        return output;
+      });
+      await expect(observeReviewedGitRefCreation(transport, run)).rejects.toThrow(GitPublicationReconciliationRequired);
+      expect(run.mock.calls.map(([command]) => command.action)).toEqual(kind === "preexisting" ? ["create-ref"] : ["create-ref", "read-ref"]);
+      expect(git(remote, ["rev-parse", "--verify", ref]).toString().trim()).toBe(fixture.candidateCommit);
+      await signedRemote(fixture);
+      await journal.recordPublicationReconciliation(handle, kind === "preexisting" ? "verification-failed" : "transport-uncertain");
+      await expect(journal.recordPublicationPullRequestAttempt(handle)).rejects.toThrow();
+      await expect(observeReviewedGitRefCreation(transport, run)).rejects.toThrow();
+      expect(run).toHaveBeenCalledTimes(kind === "preexisting" ? 1 : 2);
+      expect((await lifecycleFs.readdir(barrier)).some((name) => /branch-confirmed|pr-write-attempted|published/.test(name))).toBe(false);
+      const closed = await close();
+      expect(closed).toMatchObject({ phase: "reconcile-required", lastAttempt: "branch", authority: "none", barrier: "retained" });
+      expect(closed.pullRequest).toBeUndefined();
+    });
+  });
+
+  it("cancels after a flushed branch marker but before the local push", async () => {
+    await lifecycle(async ({ transport, handle, controller, execute, barrier, close }) => {
+      await journal.recordPublicationBranchAttempt(handle); controller.abort();
+      await expect(observeReviewedGitRefCreation(transport, execute)).rejects.toThrow();
+      expect(execute).not.toHaveBeenCalled(); expect(() => git(remote, ["show-ref", "--verify", ref])).toThrow();
+      await journal.recordPublicationReconciliation(handle, "cancelled");
+      expect(JSON.parse(await readFile(path.join(barrier, "008-reconcile-required.json"), "utf8"))).toMatchObject({ reason: "cancelled" });
+      const closed = await close();
+      expect(closed).toMatchObject({ phase: "reconcile-required", lastAttempt: "branch", authority: "none", barrier: "retained" });
+      expect(closed.pullRequest).toBeUndefined();
+    });
+  });
+
+  it("does not invoke transport if flushing the branch marker fails", async () => {
+    await lifecycle(async ({ transport, handle, execute, barrier, close }) => {
+      const marker = path.join(barrier, "007-branch-write-attempted.json");
+      await writeFile(marker, "{conflicting-marker");
+      // This await boundary is explicit test orchestration, not an implicit transport guard.
+      const orchestrate = async () => {
+        await journal.recordPublicationBranchAttempt(handle);
+        return observeReviewedGitRefCreation(transport, execute);
+      };
+      await expect(orchestrate()).rejects.toThrow("manual reconciliation");
+      expect(await readFile(marker, "utf8")).toBe("{conflicting-marker");
+      expect(execute).not.toHaveBeenCalled(); expect(() => git(remote, ["show-ref", "--verify", ref])).toThrow();
+      expect((await lifecycleFs.readdir(barrier)).some((name) => /branch-confirmed|pr-write-attempted|published/.test(name))).toBe(false);
+      const closed = await close();
+      expect(closed).toMatchObject({ phase: "reconcile-required", lastAttempt: "native-export", authority: "none", barrier: "retained" });
+      expect(closed.pullRequest).toBeUndefined();
+    });
+  });
+});

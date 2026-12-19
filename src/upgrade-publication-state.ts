@@ -6,6 +6,7 @@ import { z } from "zod";
 import { containsCredential } from "./provenance.js";
 import { readNativePrepublicationOperation, type NativePrepublicationOperation } from "./upgrade-native-operation.js";
 import { readRuntimePolicy, type RuntimePolicy } from "./upgrade-runtime-policy.js";
+import { inspectUpgradePrCreation } from "./upgrade-pr-readback.js";
 
 const oid = z.string().regex(/^[a-f0-9]{40}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -68,7 +69,7 @@ type RecordData = { schemaVersion: 2; operationId: string; owner: string; sequen
 type StoredFile = { bytes: Buffer; stat: Stats };
 type Publisher = Readonly<{ workflowId: number; workflowSha: string; actorId: number }>;
 type AttemptData = { root: Directory; barrier: Directory; intent: PublicationAttemptIntent; operationId: string; owner: string;
-  operation: NativePrepublicationOperation;
+  operation: NativePrepublicationOperation; prDefaultBranch?: string;
   publisher: Publisher; stages: NativePublicationStage[]; files: Map<string, StoredFile>; record: RecordData;
   failed: boolean; busy: boolean; signal?: AbortSignal };
 const attempts = new WeakMap<PublicationAttempt, AttemptData>();
@@ -162,6 +163,12 @@ export async function claimPublicationAttempt(policy: RuntimePolicy, operation: 
       target: { ref: context.targetPolicy.ref, commit: context.targetPolicy.commit, sha256: context.targetPolicy.sha256 },
       operationContextSha256 });
     Object.freeze(parsed.target); Object.freeze(parsed);
+    // Optional private binding for creation reconciliation only; old claims remain compatible.
+    const baseRef = context.baseRef;
+    const shortBase = typeof baseRef === "string" && baseRef.startsWith("refs/heads/")
+      ? baseRef.slice("refs/heads/".length) : undefined;
+    const prDefaultBranch = shortBase !== undefined && branch.safeParse(shortBase).success &&
+      !shortBase.startsWith("refs/") && shortBase !== parsed.branch ? shortBase : undefined;
     const { workflowId, workflowSha, actorId } = enrollment.publisher;
     const publisher = Object.freeze({ workflowId, workflowSha, actorId });
     root = await checkedDirectory(rootPath); signal?.throwIfAborted();
@@ -175,7 +182,7 @@ export async function claimPublicationAttempt(policy: RuntimePolicy, operation: 
     const recordBytes = encode(record); const storedReady = await writeImmutable(barrier, "000-ready.json", recordBytes);
     const value: AttemptData = { root, barrier, intent: parsed, operationId, operation, owner, publisher, stages: [],
       files: new Map([["intent.json", storedIntent], ["000-ready.json", storedReady]]),
-      record, failed: false, busy: false, ...(signal ? { signal } : {}) };
+      record, failed: false, busy: false, ...(prDefaultBranch !== undefined ? { prDefaultBranch } : {}), ...(signal ? { signal } : {}) };
     await audit(value); signal?.throwIfAborted();
     const handle = Object.freeze({}) as PublicationAttempt; attempts.set(handle, value); root = undefined; barrier = undefined; return handle;
   } catch { throw fail(); }
@@ -282,6 +289,22 @@ export async function recordPublicationPullRequestObserved(handle: PublicationAt
     const parsed = pullRequestObservation.parse(observed);
     demand(parsed.url === `https://github.com/${value.intent.repository}/pull/${parsed.number}`);
     return await transition(handle, ["pr-write-attempted"], "published", { pullRequest: parsed });
+  } catch { value.failed = true; throw fail(); }
+}
+/** Retains validated creation evidence after lost/failed readback, not verified publication.
+ * Snapshot before any await. This neither authorizes retries nor releases the barrier. */
+export async function recordPublicationPullRequestReconciliation(handle: PublicationAttempt, created: unknown,
+  reason: PublicationReconciliationReason): Promise<PublicationRecoveryFacts> {
+  const value = owned(handle);
+  try {
+    demand(value.record.phase === "pr-write-attempted");
+    if (value.prDefaultBranch === undefined) throw fail();
+    const observed = inspectUpgradePrCreation({ repository: value.intent.repository, repositoryId: value.intent.repositoryId,
+      baseCommit: value.intent.baseCommit, candidateCommit: value.intent.candidateCommit, branch: value.intent.branch,
+      defaultBranch: value.prDefaultBranch }, created);
+    if (!observed) throw fail();
+    const parsedReason = reasonSchema.parse(reason);
+    return await transition(handle, ["pr-write-attempted"], "reconcile-required", { pullRequest: observed, reason: parsedReason });
   } catch { value.failed = true; throw fail(); }
 }
 export async function recordPublicationReconciliation(handle: PublicationAttempt, reason: PublicationReconciliationReason): Promise<PublicationRecoveryFacts> {

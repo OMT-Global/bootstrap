@@ -19,7 +19,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: OMT-Global/bootstrap/.github/workflows/full-release-validation-reusable.yml@e1f8839f0a36ed56ab7efb8252f9911310b748a5
+    uses: OMT-Global/bootstrap/.github/workflows/full-release-validation-reusable.yml@97a340eb153925a84f30782484629f7c0b852331
     with:
       target_ref: ${{ inputs.target_ref }}
       release_profile: ${{ inputs.release_profile }}

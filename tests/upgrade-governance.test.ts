@@ -873,3 +873,90 @@ it("links the selected current public cohort in template preview without a reque
     expect(human.output).toContain(prPreview.body);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+describe("exception review in ordinary command report projection", () => {
+  const review = "Applicable exceptions require human review before a fleet upgrade PR.";
+  function declaration(id: number, decision: boolean) {
+    const exception = { id: "HIDDEN-DECLARATION", policy: "hidden-policy", scope: "repository", rationale: "hidden-rationale",
+      approvedBy: "hidden-actor", issue: "https://github.com/OMT-Global/bootstrap/issues/62", permanent: false, expiresAt: "2099-01-01" };
+    source(id).manifest.exceptions.push(exception);
+    if (decision) fixtures.records.push(recordDecision(102, { schemaVersion: 1, kind: "exception", cohort: 100,
+      repositoryId: id, targetDigest: target.digest, exceptionDigest: runtimeDigest(exception), expiresAt: exception.expiresAt }));
+  }
+  it.each(["matching", "missing", "none", "other-repository"] as const)("reports batch exception review truthfully (%s)", async (kind) => {
+    fixtures.nativeDecisions = true;
+    passedPilot();
+    if (kind === "matching" || kind === "missing") declaration(2, kind === "matching");
+    if (kind === "other-repository") declaration(1, false);
+    const runtime = await import("../src/upgrade-runtime-policy.js");
+    const originalConfig = runtime.missingRuntimeConfiguration;
+    const config = vi.spyOn(runtime, "missingRuntimeConfiguration").mockImplementation((value, selected) => {
+      if (selected.repositoryId !== 2) return originalConfig(value, selected);
+      expect(fixtures.runtimeCaptures.has(value)).toBe(true);
+      expect(selected.repository).toBe("OMT-Global/b");
+      return ["publication-app-unconfigured"];
+    });
+    const governance = await import("../src/upgrade-governance.js");
+    const originalObserve = governance.observeUpgradeGovernance;
+    const seen: { row: unknown; bytes: string }[] = [];
+    const capture = vi.spyOn(governance, "observeUpgradeGovernance").mockImplementation(async (...args) => {
+      const owned = await originalObserve(...args);
+      seen.push({ row: owned.plan, bytes: JSON.stringify(owned.plan) });
+      return owned;
+    });
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-exreport-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, JSON.stringify(request(2)));
+      let reads: number | undefined;
+      for (const flags of [{}, { policyEvidence: true }, { prPreview: true }]) for (const json of [true, false]) {
+        vi.mocked(fetch).mockClear();
+        const result = await runGovernedUpgradeCommand(filename, { ...flags, json });
+        const count = vi.mocked(fetch).mock.calls.length;
+        if (reads === undefined) reads = count; else expect(count).toBe(reads);
+        expect(result.output).not.toMatch(/HIDDEN-DECLARATION|hidden-policy|hidden-rationale|hidden-actor/);
+        if (kind === "missing") {
+          expect(result.exitCode).toBe(1);
+          expect(result.output).toContain("exception-decision-required");
+          expect(result.output).not.toMatch(/prPreview|DRAFT|"plan"/);
+          continue;
+        }
+        expect(result.exitCode).toBe(0);
+        const required = kind === "matching";
+        if (json) {
+          const report = JSON.parse(result.output);
+          expect(report).toMatchObject({ status: "planned", authority: "none", publication: "unavailable", independentReview: "pending",
+            plan: { role: "batch", status: required ? "review-required" : "eligible" } });
+          if (required) expect(report.plan.reason).toBe(review);
+          else expect(report.plan.reason).toBe("Patch upgrade is eligible after the representative class pilot passed.");
+          if (!("policyEvidence" in flags)) expect(report).not.toHaveProperty("declaredExceptionCount");
+        } else {
+          expect(result.output).toContain(`· batch · ${required ? "review-required" : "eligible"}`);
+          if (required) { expect(result.output).toContain(review); expect(result.output).not.toContain("Patch upgrade is eligible"); }
+        }
+      }
+      if (kind !== "missing") {
+        expect(seen.length).toBeGreaterThan(0);
+        for (const { row, bytes } of seen) { expect(JSON.stringify(row)).toBe(bytes); expect(row).toMatchObject({ status: "eligible" }); }
+      }
+      const publish = await runGovernedUpgradeCommand(filename, { json: true, publish: true, prPreview: true });
+      expect(JSON.parse(publish.output)).toEqual({ schemaVersion: 1, authority: "none", publication: "unavailable", status: "blocked", reason: "publication-unavailable" });
+    } finally { capture.mockRestore(); config.mockRestore(); await rm(directory, { recursive: true, force: true }); }
+  });
+  it("retains the pending representative requirement alongside separate exception review", async () => {
+    fixtures.nativeDecisions = true; declaration(1, true);
+    const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "bootstrap-exreport-pilot-"));
+    const filename = path.join(directory, "request.json");
+    try {
+      await writeFile(filename, JSON.stringify(request()));
+      for (const flags of [{}, { policyEvidence: true }, { prPreview: true }]) {
+        const result = await runGovernedUpgradeCommand(filename, { ...flags, json: true });
+        expect(result.exitCode).toBe(0);
+        const report = JSON.parse(result.output);
+        expect(report.plan).toMatchObject({ role: "pilot", status: "review-required", pilotOutcome: "pending" });
+        expect(report.plan.reason).toContain("Record a passing representative pilot");
+        expect(report.plan.reason.split(review)).toHaveLength(2);
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+});

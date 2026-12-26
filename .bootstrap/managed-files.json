@@ -134,7 +134,7 @@
       "source": "bootstrap"
     },
     "project.bootstrap.yaml": {
-      "sha256": "d6d491c8a7fc57f356a38ed7944310399157e65593cbfd35b769e4907d7ef7d8",
+      "sha256": "72d5542db8a3655694675f3e6760b92ffeda7d070e0ebbdd0473eb32d2aca49b",
       "source": "bootstrap"
     },
     "scripts/check-detect-secrets.sh": {

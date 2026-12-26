@@ -1090,8 +1090,8 @@ license:
     toSha256: 27b236c696774e244ca47b4eaf8be72fd0ed06876b9f94e2cd447ae7171805e2
     approvedBy: jmcte (owner confirmation for Bootstrap PR 358, 2026-12-25)
     issue: https://github.com/OMT-Global/bootstrap/pull/358
-    reconciliation: Update versions and registry sources for 17 changed runtime packages.
-      Verified tarball integrity and license evidence; first-party licensing is unchanged.
+    reconciliation: Update versions and registry sources for 17 changed runtime packages. Verified
+      tarball integrity and license evidence; first-party licensing is unchanged.
   transition:
     from:
       mode: existing-unclassified

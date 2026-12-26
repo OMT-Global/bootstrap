@@ -21,9 +21,9 @@
     "check": "npm run typecheck && npm run test"
   },
   "dependencies": {
-    "@aws-sdk/client-kms": "3.1189.0",
-    "@aws-sdk/client-s3": "3.1189.0",
-    "@aws-sdk/client-sts": "3.1189.0",
+    "@aws-sdk/client-kms": "3.1194.0",
+    "@aws-sdk/client-s3": "3.1194.0",
+    "@aws-sdk/client-sts": "3.1194.0",
     "commander": "^14.0.2",
     "commonmark": "0.31.2",
     "jose": "6.3.1",

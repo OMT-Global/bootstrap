@@ -919,8 +919,9 @@ function normalizePackageManager(
 
 export function normalizeManifest(raw: z.input<typeof manifestSchema>): BootstrapManifest {
   const parsed = manifestSchema.parse(raw);
-  if (parsed.ci?.codeqlLanguages?.includes("actions") && parsed.ci.codeqlSetup !== "default") {
-    throw new Error("The actions CodeQL language requires ci.codeqlSetup: default; advanced Actions projection is not supported.");
+  const codeqlLanguages = parsed.ci?.codeqlLanguages;
+  if (codeqlLanguages && new Set(codeqlLanguages).size !== codeqlLanguages.length) {
+    throw new Error("ci.codeqlLanguages must not contain duplicate languages.");
   }
   if (parsed.ci?.codeqlSetup === "default" && (parsed.ci.codeqlLanguages?.length === 0 ||
     (parsed.ci.codeqlLanguages === undefined && parsed.archetype.kind === "generic-empty"))) {

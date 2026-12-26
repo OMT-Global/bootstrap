@@ -15,7 +15,7 @@ ci:
 
 GitHub owns native default-setup triggers. Their successful coverage and hosted execution require captured evidence; they do not inherit the generated workflow’s event conditions. The generated advanced CodeQL and SBOM jobs retain their trusted-push/schedule boundary.
 
-`actions` is supported here only for default setup. Advanced mode retains its existing supported language matrix and checks. An unexpected advanced CodeQL job remains blocking in default mode. Choosing default mode omits only that job: dependency-review activation, SBOM artifacts, trusted events, fork isolation, secret exclusion, private reporting, and the other capability observations remain required.
+`actions` is supported in both setup modes. Explicit or omitted advanced mode projects each language once, with `build-mode: none` for Actions, Python and Rust and a distinct `/language:${{ matrix.language }}` category. Duplicate declarations are rejected. An explicit `ci.githubHostedImage: ubuntu-24.04` remains honored; omitted setup remains omitted when serialized. Advanced mode retains its existing trusted-event and hosted-isolation checks. An unexpected advanced CodeQL job remains blocking in default mode. Choosing default mode omits only that job: dependency-review activation, SBOM artifacts, trusted events, fork isolation, secret exclusion, private reporting, and the other capability observations remain required.
 
 ### Checking the live plan
 

@@ -9,7 +9,7 @@ import { renderManagedFiles } from "../src/archetypes.js";
 import { githubCapabilitySnapshotSchema, runConformance } from "../src/conformance.js";
 import { sha256 } from "../src/lib/hash.js";
 import { normalizeManifest, stringifyManifest } from "../src/manifest.js";
-import { applyRepo } from "../src/render.js";
+import { applyRepo, planRepo } from "../src/render.js";
 import type { PolicyException } from "../src/types.js";
 
 const directories: string[] = [];
@@ -87,12 +87,12 @@ describe("explicit CodeQL setup mode", () => {
     expect(sha256(workflow(absent))).toBe(reviewedSecurityWithReadOnlySbomSha256);
   });
 
-  it("supports Actions coverage in explicit default mode and rejects unsupported advanced Actions projection", () => {
+  it("supports Actions coverage in both default and advanced modes while rejecting invalid modes", () => {
     const manifest = normalizeManifest(input({ codeqlSetup: "default", codeqlLanguages: ["actions", "python"] }));
     expect(manifest.ci.codeqlLanguages).toEqual(["actions", "python"]);
     expect(parse(stringifyManifest(manifest)).ci.codeqlSetup).toBe("default");
-    expect(() => normalizeManifest(input({ codeqlLanguages: ["actions"] }))).toThrow();
-    expect(() => normalizeManifest(input({ codeqlSetup: "advanced", codeqlLanguages: ["actions"] }))).toThrow();
+    expect(normalizeManifest(input({ codeqlLanguages: ["actions"] })).ci.codeqlLanguages).toEqual(["actions"]);
+    expect(normalizeManifest(input({ codeqlSetup: "advanced", codeqlLanguages: ["actions"] })).ci.codeqlLanguages).toEqual(["actions"]);
     expect(() => normalizeManifest(input({ codeqlSetup: "disabled" }))).toThrow();
     expect(() => normalizeManifest(input({ codeqlSetup: "default", codeqlLanguages: [] }))).toThrow();
   });
@@ -232,5 +232,56 @@ describe("explicit CodeQL setup mode", () => {
     }] })).toThrow();
     expect(() => githubCapabilitySnapshotSchema.parse(capabilities({ ...validDefaultSetup, extra: "ignored" }))).toThrow();
     expect(() => githubCapabilitySnapshotSchema.parse(capabilities({ ...validDefaultSetup, languages: ["unrecognized-language"] }))).toThrow();
+  });
+});
+
+
+describe("advanced Actions projection", () => {
+  const languages = ["python", "rust", "actions"];
+  it("projects omitted and explicit advanced identically, once per language on the explicit hosted image", () => {
+    const omitted = normalizeManifest(input({ codeqlLanguages: languages, githubHostedImage: "ubuntu-24.04" }));
+    const explicit = normalizeManifest(input({ codeqlSetup: "advanced", codeqlLanguages: languages, githubHostedImage: "ubuntu-24.04" }));
+    const workflow = (m: typeof omitted) => renderManagedFiles(m).find(f => f.path === ".github/workflows/security.yml")!.contents;
+    expect(workflow(omitted)).toBe(workflow(explicit));
+    expect(parse(stringifyManifest(omitted)).ci).not.toHaveProperty("codeqlSetup");
+    expect(parse(stringifyManifest(explicit)).ci.codeqlSetup).toBe("advanced");
+    const jobs = parse(workflow(omitted)).jobs;
+    expect(jobs.codeql.strategy.matrix.include).toEqual(languages.map(language => ({ language, "build-mode": "none", runner: "ubuntu-24.04" })));
+    expect(new Set(jobs.codeql.strategy.matrix.include.map((r: any) => r.language)).size).toBe(3);
+    expect(jobs.codeql.steps.find((s: any) => s.uses.startsWith("github/codeql-action/analyze@")).with.category).toBe("/language:${{ matrix.language }}");
+    expect(jobs.codeql.steps.filter((s: any) => s.uses.startsWith("github/codeql-action/")).map((s: any) => s.uses.split("@")[1])).toEqual(["915412ff23e8b7659517e607487dbeae018f2934", "915412ff23e8b7659517e607487dbeae018f2934"]);
+    expect(jobs.codeql.if).toBe("github.event_name == 'push' || github.event_name == 'schedule'");
+    expect(jobs.sbom["runs-on"]).toBe("ubuntu-24.04");
+  });
+  it.each([undefined, "advanced"])("round trips mixed generation and second-pass planning with mode %s", async mode => {
+    const ci = { codeqlLanguages: languages, githubHostedImage: "ubuntu-24.04", ...(mode ? { codeqlSetup: mode } : {}) };
+    const f = await fixture(ci);
+    const roundtrip = normalizeManifest(parse(stringifyManifest(f.manifest)));
+    expect(roundtrip).toEqual(f.manifest);
+    const first = await planRepo(roundtrip, f.directory);
+    expect(first.changes.every(c => c.type === "unchanged")).toBe(true);
+    await applyRepo(roundtrip, f.directory);
+    expect(await planRepo(roundtrip, f.directory)).toEqual(first);
+    const snapshot = capabilities(); delete snapshot.observations.find(o => o.control === "code-scanning")!.defaultSetup;
+    expect(securityFailures(await runConformance(roundtrip, f.directory, { githubCapabilities: snapshot }))).toEqual([]);
+    expect(securityFailures(await runConformance(roundtrip, f.directory, { githubCapabilities: capabilities() }))).toContainEqual(expect.objectContaining({ severity: "blocking", classification: "misconfigured" }));
+  });
+  it.each([undefined, "advanced", "default"])("rejects duplicate Actions and other languages in mode %s", mode => {
+    for (const duplicate of [["actions", "actions"], ["python", "rust", "python"]]) {
+      expect(() => normalizeManifest(input({ codeqlLanguages: duplicate, ...(mode ? { codeqlSetup: mode } : {}) }))).toThrow(/duplicate/i);
+    }
+  });
+  it.each([
+    ["duplicate row", (w: any) => w.jobs.codeql.strategy.matrix.include.push(w.jobs.codeql.strategy.matrix.include[2])],
+    ["wrong Actions build mode", (w: any) => { w.jobs.codeql.strategy.matrix.include[2]["build-mode"] = "autobuild"; }],
+    ["shared category", (w: any) => { w.jobs.codeql.steps.at(-1).with.category = "/language:python"; }],
+    ["untrusted CodeQL event", (w: any) => { w.jobs.codeql.if = "github.event_name == 'pull_request'"; }],
+    ["fork write", (w: any) => { w.jobs["dependency-review"].permissions.contents = "write"; }],
+    ["disabled SBOM", (w: any) => { w.jobs.sbom.steps.at(-1).with["upload-artifact"] = false; }]
+  ])("blocks %s in mixed advanced mode", async (_name, mutate) => {
+    const f = await fixture({ codeqlSetup: "advanced", codeqlLanguages: languages, githubHostedImage: "ubuntu-24.04" });
+    await modifyWorkflow(f, mutate as (w: any) => void);
+    const snapshot = capabilities(); delete snapshot.observations.find(o => o.control === "code-scanning")!.defaultSetup;
+    expect(securityFailures(await runConformance(f.manifest, f.directory, { githubCapabilities: snapshot })).length).toBeGreaterThan(0);
   });
 });

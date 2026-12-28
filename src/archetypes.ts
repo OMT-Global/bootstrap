@@ -10,7 +10,7 @@ import type { BootstrapManifest, RenderedFile } from "./types.js";
 
 const actionPins = {
   pathsFilter: "ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3",
-  codeQl: "915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5",
+  codeQl: "536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7",
   sbom: "66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3"
 } as const;
 

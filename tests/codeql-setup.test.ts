@@ -23,8 +23,8 @@ const scanningAvailabilityWaiver: PolicyException = {
   rationale: "Synthetic temporary provider-availability fixture.", approvedBy: "synthetic-independent-reviewer",
   issue: "#63", permanent: false, expiresAt: "2099-01-01"
 };
-// Preserves the read-only SBOM baseline; the paired CodeQL pins are now v4.39.5.
-const reviewedSecurityWithReadOnlySbomSha256 = "c2aebf33b699d345d34b0eae4a8ad4e10728ee540fa469a67870bd936ebeff85";
+// Preserves the read-only SBOM baseline; the paired CodeQL pins are now v4.39.7.
+const reviewedSecurityWithReadOnlySbomSha256 = "6e2ddd82e4f4602023032a2e7d87336dda93186573c7eafb9a83f5bbc3832d7a";
 
 function input(ci: Record<string, unknown> = {}) {
   return {
@@ -249,7 +249,7 @@ describe("advanced Actions projection", () => {
     expect(jobs.codeql.strategy.matrix.include).toEqual(languages.map(language => ({ language, "build-mode": "none", runner: "ubuntu-24.04" })));
     expect(new Set(jobs.codeql.strategy.matrix.include.map((r: any) => r.language)).size).toBe(3);
     expect(jobs.codeql.steps.find((s: any) => s.uses.startsWith("github/codeql-action/analyze@")).with.category).toBe("/language:${{ matrix.language }}");
-    expect(jobs.codeql.steps.filter((s: any) => s.uses.startsWith("github/codeql-action/")).map((s: any) => s.uses.split("@")[1])).toEqual(["915412ff23e8b7659517e607487dbeae018f2934", "915412ff23e8b7659517e607487dbeae018f2934"]);
+    expect(jobs.codeql.steps.filter((s: any) => s.uses.startsWith("github/codeql-action/")).map((s: any) => s.uses.split("@")[1])).toEqual(["536ab0cf61cdc964bbc218ac93b5274e7c297b2c", "536ab0cf61cdc964bbc218ac93b5274e7c297b2c"]);
     expect(jobs.codeql.if).toBe("github.event_name == 'push' || github.event_name == 'schedule'");
     expect(jobs.sbom["runs-on"]).toBe("ubuntu-24.04");
   });

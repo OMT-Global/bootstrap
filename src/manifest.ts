@@ -352,7 +352,7 @@ const exceptionSchema = z.object({
 });
 
 const dependabotEcosystemSchema = z.object({
-  packageEcosystem: z.enum(["npm", "github-actions", "docker", "gomod"]),
+  packageEcosystem: z.enum(["npm", "github-actions", "docker", "gomod", "cargo"]),
   directory: z.string().min(1).optional(),
   interval: z.enum(["daily", "weekly", "monthly"]).optional(),
   groupMinorAndPatch: z.boolean().optional(),

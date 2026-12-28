@@ -290,7 +290,15 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
         return;
       }
-      process.stdout.write(`${plan.map((entry) => `- [${entry.status}] ${entry.repo} (${entry.repoClass}, ${entry.risk}, ${entry.role}): ${entry.reason}${entry.status === "blocked" && entry.exceptionId ? " A recorded exception also requires human review before a fleet upgrade PR." : ""}`).join("\n")}\n`);
+      const lines = plan.map((entry) => {
+        const reminder = entry.status === "blocked" && entry.exceptionId
+          ? " A recorded exception also requires human review before a fleet upgrade PR." : "";
+        const line = `- [${entry.status}] ${entry.repo} (${entry.repoClass}, ${entry.risk}, ${entry.role}): ${entry.reason}${reminder}`;
+        // Class names can also appear in the reason. Keep the entire decision on one line.
+        return line.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (char) =>
+          `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+      });
+      process.stdout.write(`${lines.join("\n")}\n`);
     });
 
   const apply = program.command("apply").description("Apply one bootstrap target.");

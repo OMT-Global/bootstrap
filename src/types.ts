@@ -159,7 +159,7 @@ export interface AdditionalWorkflowConfig {
 }
 
 export interface DependabotEcosystemConfig {
-  packageEcosystem: "npm" | "github-actions" | "docker" | "gomod";
+  packageEcosystem: "npm" | "github-actions" | "docker" | "gomod" | "cargo";
   directory: string;
   interval: "daily" | "weekly" | "monthly";
   groupMinorAndPatch: boolean;

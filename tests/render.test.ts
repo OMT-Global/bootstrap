@@ -316,7 +316,7 @@ describe("renderManagedFiles", () => {
     expect(workflow?.contents).toContain("permissions:\n  contents: read");
     expect(workflow?.contents).toContain("if: github.event_name == 'pull_request' && vars.DEPENDENCY_REVIEW_ENABLED == 'true'\n    runs-on: ubuntu-latest");
     expect(workflow?.contents).toContain("dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0");
-    expect(workflow?.contents).toContain("codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5");
+    expect(workflow?.contents).toContain("codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7");
     expect(workflow?.contents).toContain("language: javascript-typescript");
     expect(workflow?.contents).toContain("build-mode: none");
     expect(workflow?.contents).toContain("runner: ubuntu-latest");

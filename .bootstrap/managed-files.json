@@ -78,7 +78,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/security.yml": {
-      "sha256": "dd5382fbfad568a177bb4c4cf0c2b631db282e55d69aafac288e9a6b665d07d1",
+      "sha256": "6d5c24e90bd347a7e76581843fc3a11fa9cb1f32cfe04150c74d6be36f005db5",
       "source": "bootstrap"
     },
     ".gitignore": {

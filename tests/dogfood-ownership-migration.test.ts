@@ -72,7 +72,7 @@ describe("Bootstrap ownership migration", () => {
     expect(manifest.ci.githubHostedImage).toBe("ubuntu-24.04");
     expect(manifest.release.postpublishRequiresPreflight).toBe(true);
     expect(manifest.release).toMatchObject({
-      reusableWorkflowRef: "e1f8839f0a36ed56ab7efb8252f9911310b748a5",
+      reusableWorkflowRef: "e67026b6c5584cf49937418b21acdabdcdb354ab",
       approvedRetry: true,
       approvedPublication: true,
       approvedAliases: true

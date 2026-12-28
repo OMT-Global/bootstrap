@@ -42,7 +42,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/full-release-validation.yml": {
-      "sha256": "c6f6e185eb384eb433427b4a2429473ea8abe807b868f77428bc0272a9794f98",
+      "sha256": "04cd6d9629fdf023e03d8aa1e1f90b012c03c72e7712fedcc3611fa12b48f9c3",
       "source": "bootstrap"
     },
     ".github/workflows/issue-hygiene.yml": {
@@ -58,7 +58,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/release-postpublish.yml": {
-      "sha256": "fa993c54056d17ad752961da428469c3f63fbd81075f9cc3bd5d9af323afc6c4",
+      "sha256": "f7621c93a293496f57cd6da9c3e27cf3faee3b364f478fa1b66f0053fee16da5",
       "source": "bootstrap"
     },
     ".github/workflows/release-preflight-reusable.yml": {
@@ -66,7 +66,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/release-preflight.yml": {
-      "sha256": "3f5ca33af2e36992116d4d4e96bc6f6199bc3ef2477f0d018ebf005bae449b6d",
+      "sha256": "9a03c5c808d3ae9e895cde8091679dc79b2d57f125882bd93338d96d2f3d1206",
       "source": "bootstrap"
     },
     ".github/workflows/release-publish-reusable.yml": {
@@ -74,7 +74,7 @@
       "source": "bootstrap"
     },
     ".github/workflows/release-publish.yml": {
-      "sha256": "ce5b9254b87c80840bcb9befe0ff0a1c59a5e31de5febcc4fc9096ef3ea4dc97",
+      "sha256": "47c6a06bfe8c14d67f5780296fbf14be188c8f2f74fba696f5903a2fe7c84a51",
       "source": "bootstrap"
     },
     ".github/workflows/security.yml": {
@@ -114,7 +114,7 @@
       "source": "bootstrap"
     },
     "docs/bootstrap/release-train-contract.md": {
-      "sha256": "754901ad1beec3b30b0d262742f2f99ff2d1a676f9203a5d6cd8c377426d57a8",
+      "sha256": "3dc5cab57aa176a1ee852c66516b3fe5ea2c37d36dad75d0a9a596fb923c6ba6",
       "source": "bootstrap"
     },
     "docs/bootstrap/security.md": {
@@ -134,7 +134,7 @@
       "source": "bootstrap"
     },
     "project.bootstrap.yaml": {
-      "sha256": "4e8fb7d2fe32537b40b09f941d9e8ebf37f3bcf71a2e051d35a669c5e8a7c854",
+      "sha256": "37285b96ed0efcf2f147900d4fd3765d680bd7399c781ad5197313da079fd318",
       "source": "bootstrap"
     },
     "scripts/check-detect-secrets.sh": {

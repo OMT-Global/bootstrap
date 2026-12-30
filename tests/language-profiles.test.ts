@@ -55,4 +55,49 @@ describe("resolveLanguageProfiles", () => {
       languageProfiles: { selected: ["go"], conflicts: [] }
     });
   });
+
+  it("ignores .venv and .build at every depth without changing README-only conflicts", async () => {
+    const directory = await fixtureDirectory();
+    await mkdir(path.join(directory, "nested"), { recursive: true });
+    await Promise.all([
+      writeFile(path.join(directory, "README.md"), "# Root\n"),
+      writeFile(path.join(directory, "nested", "README.md"), "# Nested\n")
+    ]);
+    const manifest = normalizeManifest({ project: { name: "readme-only", owner: "acme" }, archetype: { kind: "python-service" } });
+    const baseline = await resolveLanguageProfiles(manifest, directory);
+    expect(baseline).toEqual({
+      detected: ["documentation"],
+      selected: ["documentation"],
+      conflicts: [{ profile: "python", reason: "python-service expects the python profile, but the target detects documentation." }]
+    });
+    for (const root of [directory, path.join(directory, "nested")]) {
+      await mkdir(path.join(root, ".venv", "lib", "python3.12", "site-packages"), { recursive: true });
+      await mkdir(path.join(root, ".build", "checkouts", "Demo"), { recursive: true });
+      await writeFile(path.join(root, ".venv", "lib", "python3.12", "site-packages", "example.py"), "print('vendored')\n");
+      await writeFile(path.join(root, ".build", "checkouts", "Demo", "Package.swift"), "// checkout\n");
+    }
+    await expect(resolveLanguageProfiles(manifest, directory)).resolves.toEqual(baseline);
+  });
+
+  it("still detects real Python and Swift sources and similarly named directories", async () => {
+    const directory = await fixtureDirectory();
+    await Promise.all([
+      mkdir(path.join(directory, "src"), { recursive: true }),
+      mkdir(path.join(directory, "Sources"), { recursive: true }),
+      mkdir(path.join(directory, "venv"), { recursive: true }),
+      mkdir(path.join(directory, ".build-cache"), { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(path.join(directory, "src", "main.py"), "print('real')\n"),
+      writeFile(path.join(directory, "Sources", "App.swift"), "// real\n"),
+      writeFile(path.join(directory, "venv", "helper.py"), "print('near-miss dir')\n"),
+      writeFile(path.join(directory, ".build-cache", "Tool.swift"), "// near-miss dir\n")
+    ]);
+    const manifest = normalizeManifest({ project: { name: "real-sources", owner: "acme" }, archetype: { kind: "generic-empty" } });
+    await expect(resolveLanguageProfiles(manifest, directory)).resolves.toEqual({
+      detected: ["python", "swift"],
+      selected: ["python", "swift"],
+      conflicts: []
+    });
+  });
 });

@@ -29,7 +29,7 @@ export interface LanguageProfileResolution {
   conflicts: LanguageProfileConflict[];
 }
 
-const ignoredDirectories = new Set([".git", ".next", ".turbo", "build", "coverage", "dist", "node_modules", "target", "vendor"]);
+const ignoredDirectories = new Set([".build", ".git", ".next", ".turbo", ".venv", "build", "coverage", "dist", "node_modules", "target", "vendor"]);
 
 function profileForPath(relativePath: string): LanguageProfile[] {
   const basename = path.posix.basename(relativePath).toLowerCase();

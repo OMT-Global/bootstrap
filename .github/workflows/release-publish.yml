@@ -53,7 +53,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: OMT-Global/bootstrap/.github/workflows/release-publish-reusable.yml@e67026b6c5584cf49937418b21acdabdcdb354ab
+    uses: OMT-Global/bootstrap/.github/workflows/release-publish-reusable.yml@66b07fe8068ea48679a5684d6adb21123b510870
     with:
       tag: ${{ inputs.tag }}
       channel: ${{ inputs.channel }}

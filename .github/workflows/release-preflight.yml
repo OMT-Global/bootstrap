@@ -28,7 +28,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: OMT-Global/bootstrap/.github/workflows/release-preflight-reusable.yml@e67026b6c5584cf49937418b21acdabdcdb354ab
+    uses: OMT-Global/bootstrap/.github/workflows/release-preflight-reusable.yml@66b07fe8068ea48679a5684d6adb21123b510870
     with:
       version: ${{ inputs.version }}
       channel: ${{ inputs.channel }}

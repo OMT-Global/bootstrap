@@ -18,7 +18,7 @@ release:
   enabled: true
   maturity: governed
   reusableWorkflowRepo: OMT-Global/bootstrap
-  reusableWorkflowRef: e1f8839f0a36ed56ab7efb8252f9911310b748a5
+  reusableWorkflowRef: e67026b6c5584cf49937418b21acdabdcdb354ab
 ```
 
 Governed repos receive thin caller workflows for preflight, validation, publish, and postpublish verification. Package-specific behavior belongs in hook scripts under `scripts/release/`.

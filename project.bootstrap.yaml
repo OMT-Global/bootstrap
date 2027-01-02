@@ -1399,7 +1399,7 @@ release:
   updateMajorTag: true
   updateMinorTag: true
   reusableWorkflowRepo: OMT-Global/bootstrap
-  reusableWorkflowRef: e1f8839f0a36ed56ab7efb8252f9911310b748a5
+  reusableWorkflowRef: e67026b6c5584cf49937418b21acdabdcdb354ab
   postpublishRequiresPreflight: true
   approvedRetry: true
   approvedPublication: true
